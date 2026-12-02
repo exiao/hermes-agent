@@ -918,7 +918,6 @@ class _GateSpec:
     noun: str                 # "command" | "code" — for the pending STOP text
     transport: bool           # offer the selected plugin transport first
     user_approved: bool       # human approval resets the denial tally
-    redact_cli: bool          # CLI prompt + hooks see the redacted copy
     pending_keys: bool        # pending fallback: redacted ``pending_approval`` shape (True)
                               # vs raw ``approval_required`` (False)
     # Message templates. ``{breaker}`` = the denial circuit-breaker addendum,
@@ -983,7 +982,7 @@ _STOP_ACTION = (
 )
 
 _COMMAND_GATE = _GateSpec(
-    noun="command", transport=True, user_approved=True, redact_cli=False, pending_keys=True,
+    noun="command", transport=True, user_approved=True, pending_keys=True,
     notify_failed="BLOCKED: Failed to send approval request to user. Do NOT retry.",
     gateway_refused="BLOCKED: Command {reason}.{reason_addendum}" + _STOP_COMMAND
                     + "{timeout_addendum}{breaker}",
@@ -998,7 +997,7 @@ _COMMAND_GATE = _GateSpec(
     smart_log="Smart approval: auto-approved '{command}' ({description})",
 )
 _EXECUTE_CODE_GATE = _GateSpec(
-    noun="code", transport=True, user_approved=True, redact_cli=True, pending_keys=True,
+    noun="code", transport=True, user_approved=True, pending_keys=True,
     notify_failed="BLOCKED: Failed to send execute_code approval request to user. Do NOT retry.",
     gateway_refused=(
         "BLOCKED: execute_code script {reason}.{reason_addendum} The user has "
@@ -1019,7 +1018,7 @@ _EXECUTE_CODE_GATE = _GateSpec(
 # Plugin-escalated tool calls / protected writes: no transport, no breaker,
 # no user_approved marker (parity with the historical gate).
 _ACTION_GATE = _GateSpec(
-    noun="action", transport=False, user_approved=False, redact_cli=False, pending_keys=False,
+    noun="action", transport=False, user_approved=False, pending_keys=False,
     notify_failed="BLOCKED: Failed to send approval request to user. Do NOT retry.",
     gateway_refused="BLOCKED: Action {reason}.{reason_addendum}" + _STOP_ACTION
                     + "{timeout_addendum}",
@@ -1201,8 +1200,6 @@ def _ask_human(spec: _GateSpec, *, command: str, description: str,
         if not _should_fall_through_to_cli_approval(
             is_cli=is_cli, approval_callback=approval_callback, notify_cb=notify_cb,
         ):
-            if not spec.pending_keys:
-                display_command, display_description = command, description
             return _pending_result(
                 spec, session_key, command=display_command, description=display_description, pattern_key=pattern_key,
                 pattern_keys=pattern_keys, body=pending_body, smart_denied=smart_denied, gateway=is_gateway,
@@ -1210,10 +1207,8 @@ def _ask_human(spec: _GateSpec, *, command: str, description: str,
             )
 
     # CLI interactive: single combined prompt, wrapped in the pre/post plugin hooks.
-    prompt_command, prompt_description = command, description
-    if spec.redact_cli:
-        prompt_command = _redact_for_approval(command)
-        prompt_description = _redact_for_approval(description)
+    prompt_command = _redact_for_approval(command)
+    prompt_description = _redact_for_approval(description)
     hook_kwargs = dict(command=prompt_command, description=prompt_description, pattern_key=pattern_key,
                        pattern_keys=list(pattern_keys), session_key=session_key, surface="cli")
     approval_context._fire_approval_hook("pre_approval_request", **hook_kwargs)

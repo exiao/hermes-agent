@@ -95,6 +95,29 @@ class TestCliPathFiresHooks:
         assert post_kwargs["surface"] == "cli"
         assert post_kwargs["command"] == "rm -rf /tmp/test-hook"
 
+    def test_hooks_never_see_secrets_in_command(self, isolated_session, monkeypatch):
+        monkeypatch.setenv("HERMES_INTERACTIVE", "1")
+        monkeypatch.delenv("HERMES_GATEWAY_SESSION", raising=False)
+        monkeypatch.delenv("HERMES_EXEC_ASK", raising=False)
+        monkeypatch.setattr(approval_module, "_get_approval_mode", lambda: "manual")
+        secret = "sk-proj-abc123xyz4567890abcdef"
+        captured = []
+
+        def fake_invoke_hook(hook_name, **kwargs):
+            captured.append((hook_name, kwargs))
+            return []
+
+        with patch("hermes_cli.plugins.invoke_hook", side_effect=fake_invoke_hook):
+            check_all_command_guards(
+                f"OPENAI_API_KEY={secret} rm -rf /tmp/test-hook", "local",
+                approval_callback=lambda *a, **k: "once",
+            )
+
+        hook_commands = [kw["command"] for name, kw in captured if name.endswith("approval_request")
+                         or name.endswith("approval_response")]
+        assert hook_commands
+        assert all(secret not in c for c in hook_commands)
+
     def test_deny_reported_to_post_hook(self, isolated_session, monkeypatch):
         monkeypatch.setenv("HERMES_INTERACTIVE", "1")
         monkeypatch.delenv("HERMES_GATEWAY_SESSION", raising=False)

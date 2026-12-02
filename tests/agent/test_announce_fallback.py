@@ -66,16 +66,6 @@ def test_flag_off_buffers(stub):
     assert stub._hidden_fallback_notice == "⚠️ trying fallback..."
 
 
-def test_switch_site_routes_through_flag():
-    """try_activate_fallback's switch notice must go through the flag-aware helper, not straight
-    to the live announcer (the upstream merge had dropped the buffered path)."""
-    import pathlib
-
-    src = (pathlib.Path(__file__).resolve().parents[2] / "agent" / "chat_completion_helpers.py").read_text()
-    assert "agent._announce_or_buffer_fallback(notice)" in src
-    assert "announce_fallback_switch(agent, notice)" not in src
-
-
 def test_missing_attr_defaults_to_buffer(stub):
     # No _announce_fallback set at all → safe default is buffer (quiet).
     assert not hasattr(stub, "_announce_fallback")

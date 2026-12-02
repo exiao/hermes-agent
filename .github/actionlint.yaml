@@ -4,20 +4,9 @@
 self-hosted-runner:
   labels:
     - ubuntu-latest
-    - ubuntu-latest
     - ubuntu-24.04-arm
     - windows-latest
-    - windows-latest
-    - macos-latest
     - macos-latest
     - macos-15
-    - macos-15
-    - ubuntu-latest
-    - windows-latest
-    - ubuntu-latest
-    - windows-latest
-    - ubuntu-latest
-    - ubuntu-24.04-arm
-    - windows-latest
     # GitHub larger runners still used by matrices not yet migrated.
     - windows-latest-32-arm-core

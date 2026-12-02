@@ -95,3 +95,11 @@ def test_wake_turn_after_cooldown_posts_no_restore_or_switch_chatter(agent_and_n
     # it never saw.
     notices = _turn(agent, shown)
     assert len(notices) == 1 and notices[0].startswith("⚠️ Model fallback")
+
+
+def test_flag_off_recovered_user_turn_shows_no_switch_line(agent_and_notices):
+    """Fork default (``agent.announce_fallback: false``): a turn the fallback answers posts no switch
+    line, because the buffered notice is dropped once the turn succeeds."""
+    agent, shown = agent_and_notices
+    agent._announce_fallback = False
+    assert _turn(agent, shown) == []
