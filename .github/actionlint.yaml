@@ -10,8 +10,8 @@ self-hosted-runner:
     - windows-latest
     - macos-latest
     - macos-latest
-    - blacksmith-6vcpu-macos-15
-    - blacksmith-12vcpu-macos-15
+    - macos-15
+    - macos-15
     - ubuntu-latest
     - windows-latest
     - ubuntu-latest
