@@ -334,7 +334,7 @@ def _agent_cache_base_for_env(env: Any) -> str | None:
         # Base's _CACHE_BASE_BY_BACKEND has no ssh entry that can express a
         # profile-scoped root, so resolve it here (this PR). Every other
         # backend keeps base's table lookup.
-        from tools.credential_files import _ssh_profile_remote_hermes_home
+        from terminal_backends.credential_files import _ssh_profile_remote_hermes_home
 
         return _ssh_profile_remote_hermes_home()
     return _CACHE_BASE_BY_BACKEND.get(backend)

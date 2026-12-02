@@ -17,6 +17,7 @@ import sqlite_support
 from hermes_cli import kanban_db as kb
 from hermes_cli import kanban_db_connect as kbc
 from hermes_cli import kanban_db_dispatch as kbd
+from hermes_cli import kanban_db_respawn_guard as kbrg
 from hermes_cli import kanban_db_workspace as kbw
 
 
@@ -1454,7 +1455,7 @@ def test_respawn_guard_stale_success_not_guarded(kanban_home):
     """A completed run outside the guard window does not block re-spawn."""
     with kbc.connect() as conn:
         t = kb.create_task(conn, title="old-done", assignee="alice")
-        old_end = int(time.time()) - kbd._RESPAWN_GUARD_SUCCESS_WINDOW - 60
+        old_end = int(time.time()) - kbrg._RESPAWN_GUARD_SUCCESS_WINDOW - 60
         conn.execute(
             "INSERT INTO task_runs (task_id, status, outcome, started_at, ended_at) "
             "VALUES (?, 'done', 'completed', ?, ?)",
@@ -1681,7 +1682,7 @@ def test_respawn_guard_old_pr_comment_not_guarded(kanban_home):
     """A GitHub PR URL in a comment older than the PR window does not block."""
     with kbc.connect() as conn:
         t = kb.create_task(conn, title="old-pr", assignee="alice")
-        old_ts = int(time.time()) - kbd._RESPAWN_GUARD_PR_WINDOW - 60
+        old_ts = int(time.time()) - kbrg._RESPAWN_GUARD_PR_WINDOW - 60
         conn.execute(
             "INSERT INTO task_comments (task_id, author, body, created_at) "
             "VALUES (?, 'worker', "

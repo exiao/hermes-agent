@@ -1974,7 +1974,7 @@ def try_activate_fallback(agent, reason: FailoverReason | None = None, reset_at=
     from agent.fallback_cooldown import (
         _arm_rate_limit_cooldown, _fallback_chain_exhausted, switch_deferred_by_reset,
     )
-    from agent.fallback_notice import announce_fallback_switch, fallback_trigger_text
+    from agent.fallback_notice import fallback_trigger_text
     if switch_deferred_by_reset(agent, reason, reset_at):
         return False
     cooldown_seconds = _arm_rate_limit_cooldown(agent, reason, reset_at=reset_at)
@@ -2009,7 +2009,8 @@ def try_activate_fallback(agent, reason: FailoverReason | None = None, reset_at=
             if cooldown_seconds is not None:
                 remaining = max(0, math.ceil(agent._rate_limited_until - hermes_time.deadline_clock()))
                 notice += f" Primary retry eligible in ~{remaining} s; recovery is not guaranteed."
-            announce_fallback_switch(agent, notice)
+            # Fork: ``agent.announce_fallback`` picks live (upstream) vs buffered; see run_agent.
+            agent._announce_or_buffer_fallback(notice)
             # ``_fallback_activated`` is also reused by `/model --once` restoration; separate
             # provenance so the restore path only emits a recovery notice after a real fallback.
             agent._provider_fallback_active = True

@@ -35,6 +35,7 @@ from approval.detection.applescript import OSASCRIPT_OPAQUE_DESCRIPTION, OSASCRI
 from approval.detection.quoted_newlines import _mask_quoted_newlines
 from approval.detection.variation_selectors import _EMOJI_RANGE, _HIDDEN_VARIATION_SELECTOR_RE
 from approval.detection.wmic import WmicShadowDeleteMatcher
+from approval.detection import fork_policy as _fork_policy
 
 
 # Sensitive write targets, matched via ~ / $HOME / $HERMES_HOME spellings. The resolved absolute
@@ -1854,10 +1855,20 @@ def _iter_dangerous_descriptions(command: str, only: frozenset[str] | None = Non
         (pattern_re, description) for pattern_re, description in DANGEROUS_PATTERNS_COMPILED if description in only
     ]
     capped: list[str] = []
+    # Fork policy (approval/detection/fork_policy.py): a leased force push to one ordinary
+    # non-protected branch is allowed; the upstream self-kill rules are replaced by clause-scoped ones.
+    # The carve-out reads the raw command (variants stay lazy so the scan budget behaves as upstream's).
+    fork_rules = only is None
+    safe_lease = fork_rules and _fork_policy.is_safe_lease_push_to_feature_branch(command.lower())
+    # Protected-ref findings go after every upstream rule, so a more specific reason (force push) leads.
+    fork_protected: list[str] = []
     for command_variant in _command_detection_variants(command, capped=capped):
         command_lower = _lower_preserving_flags(command_variant)
         masked_lower: str | None = None
         for pattern_re, description in patterns:
+            if fork_rules and (description in _fork_policy.SELF_TERM_DESCRIPTIONS
+                               or (safe_lease and description in _fork_policy.FORCE_PUSH_DESCRIPTIONS)):
+                continue
             if description in _QUOTE_MASKED_DANGEROUS_DESCRIPTIONS or description == _PS_PIPE_ALIAS_DESCRIPTION:
                 if masked_lower is None:
                     masked_lower = _lower_preserving_flags(
@@ -1875,6 +1886,15 @@ def _iter_dangerous_descriptions(command: str, only: frozenset[str] | None = Non
                     yield description
             elif pattern_re.search(command_lower):
                 yield description
+        if fork_rules:
+            variant_lower = command_variant.lower()
+            fork_protected.extend(description for pattern_re, description in _fork_policy.PROTECTED_PUSH_PATTERNS
+                                  if pattern_re.search(variant_lower))
+            self_view = _fork_policy.build_self_term_scan_view(variant_lower)
+            for pattern_re, description in _fork_policy.STRICT_SELF_TERM_PATTERNS:
+                if pattern_re.search(self_view):
+                    yield description
+    yield from fork_protected
     if capped and only is None:
         yield _PARSER_LIMIT_DESCRIPTION
     if only is not None:
@@ -1885,7 +1905,8 @@ def _iter_dangerous_descriptions(command: str, only: frozenset[str] | None = Non
     normalized = _normalize_command_for_detection(command)
     for description, _ in _execution_flag_findings(normalized):
         yield description
-    if _is_shell_token_spliced_gateway_lifecycle(command):
+    # Fork: a redirect target (`> /var/log/hermes-gateway.log`) is not a gateway lifecycle command.
+    if _is_shell_token_spliced_gateway_lifecycle(_fork_policy.strip_output_redirect_targets(command)):
         yield _GATEWAY_LIFECYCLE_SPLICE_DESCRIPTION
     if _HIDDEN_VARIATION_SELECTOR_RE.search(command):
         yield _INVISIBLE_UNICODE_DESCRIPTION

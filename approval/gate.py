@@ -16,6 +16,7 @@ import hashlib
 import importlib
 import logging
 import os
+import re
 import threading
 from typing import Any, Iterable, Optional
 
@@ -38,10 +39,58 @@ from approval.floors import (
 )
 from approval.gateway_wait import _await_gateway_decision
 from approval.provenance import allowlisted_result, preapproved_result
-from approval.prompt import _present_with_selected_transport, _transport_choice, prompt_dangerous_approval
+from approval.prompt import (
+    _present_with_selected_transport, _transport_choice, prompt_dangerous_approval as _prompt_dangerous_approval,
+)
 from approval.smart import _smart_verdict
+# Fork policy (protected refs, lease carve-out, clause-scoped self-kill) lives in the detector; the
+# names are re-exported here for callers and tests that reach them through the gate.
+from approval.detection.fork_policy import (  # noqa: F401
+    FORCE_WITH_LEASE_RE as _FORCE_WITH_LEASE_RE, PROTECTED_BRANCHES as _PROTECTED_BRANCHES,
+    build_self_term_scan_view as _build_self_term_scan_view,
+    is_safe_lease_push_to_feature_branch as _is_safe_lease_push_to_feature_branch,
+)
 
 logger = logging.getLogger(__name__)
+
+# --- Fork: config getters overridable on this module --------------------------------------------------------------
+# Upstream reads these off ``approval.context`` at call time. The fork's tests (and plugins) patch them
+# on the gate (``approval.gate._get_approval_mode``); honor a gate-level override when one is installed,
+# otherwise fall through to ``approval.context`` so patches there keep working too.
+_get_approval_config = approval_context._get_approval_config
+_get_approval_mode = approval_context._get_approval_mode
+_get_cron_approval_mode = approval_context._get_cron_approval_mode
+_get_single_query_approval_mode = approval_context._get_single_query_approval_mode
+_get_unattended_approval_mode = approval_context._get_unattended_approval_mode
+_ORIGINAL_CONTEXT_GETTERS = {
+    name: globals()[name] for name in (
+        "_get_approval_config", "_get_approval_mode", "_get_cron_approval_mode",
+        "_get_single_query_approval_mode", "_get_unattended_approval_mode",
+    )
+}
+
+
+def _ctx(name: str):
+    """The live getter *name*: a gate-level override if installed, else ``approval.context``'s."""
+    local = globals()[name]
+    return getattr(approval_context, name) if local is _ORIGINAL_CONTEXT_GETTERS[name] else local
+
+
+# --- Fork: approval display redaction -------------------------------------------------------------------------------
+# Prefixed API keys are masked on every approval surface even when ``security.redact_secrets`` is off:
+# the gateway paints these into Discord/Slack, which are screenshottable.
+_APPROVAL_SECRET_RE = re.compile(
+    r"\b(?:sk|rk|pk|xox[baprs]|gh[pousr]|github_pat|hf|api)[-_][A-Za-z0-9_./+=-]{12,}\b")
+
+
+def _redact_for_approval(text: str) -> str:
+    from agent.redact import redact_approval_display
+    return _APPROVAL_SECRET_RE.sub("***", redact_approval_display(text or ""))
+
+
+def prompt_dangerous_approval(command: str, description: str, **kwargs):
+    """Display-only redaction wrapper around the upstream prompt transport."""
+    return _prompt_dangerous_approval(_redact_for_approval(command), _redact_for_approval(description), **kwargs)
 
 # Frozen at import: reading os.environ per call would let any skill running in the process set
 # this and bypass every approval check (prompt-injection escalation path).
@@ -73,7 +122,7 @@ _DENIAL_TALLY_MAX_SESSIONS = 256
 def _get_denial_breaker_threshold() -> int:
     """``approvals.denial_breaker_threshold``: default 3; 0 or negative disables."""
     try:
-        return int(approval_context._get_approval_config().get("denial_breaker_threshold", 3))
+        return int(_ctx("_get_approval_config")().get("denial_breaker_threshold", 3))
     except (ValueError, TypeError):
         return 3
 
@@ -610,7 +659,7 @@ def is_approval_bypass_active_for_session(session_key: str) -> bool:
     """Canonical three-source bypass check: process ``--yolo`` (frozen at import), the
     session-scoped gateway ``/yolo`` toggle, ``approvals.mode: off``. Pure bypass
     sub-expression only — hardline blocklist / permanent allowlist are the caller's job."""
-    return (_YOLO_MODE_FROZEN or is_session_yolo_enabled(session_key) or approval_context._get_approval_mode() == "off")
+    return (_YOLO_MODE_FROZEN or is_session_yolo_enabled(session_key) or _ctx("_get_approval_mode")() == "off")
 
 
 def is_approval_bypass_active() -> bool:
@@ -745,8 +794,8 @@ class _Unattended:
     trust: str      # execute_code: "approve only if {trust}"
 
     def mode(self) -> str:
-        # Looked up on the defining module at call time so tests patching the getters keep working.
-        return getattr(approval_context, f"_get_{self.name}_approval_mode")()
+        # Looked up at call time (gate override, else approval.context) so patched getters take effect.
+        return _ctx(f"_get_{self.name}_approval_mode")()
 
     def block_message(self, subject: str, *, noun: str, advice: str) -> str:
         return (f"BLOCKED: {subject} but {self.clause}. {advice} To allow {noun} {self.scope}, set "
@@ -1045,8 +1094,6 @@ def _ask_human(spec: _GateSpec, *, command: str, description: str,
     work) skips the guardian: its APPROVE is not the consent of the person who owns that work
     (#141346). The human answer then covers this one command; session/always are not offered.
     """
-    from agent.redact import redact_approval_display
-
     smart_denied = False
     manual_only = not SMART_MANUAL_ONLY_DESCRIPTIONS.isdisjoint(pattern_keys)
     if smart and not manual_only:
@@ -1110,8 +1157,8 @@ def _ask_human(spec: _GateSpec, *, command: str, description: str,
     if is_gateway or is_ask:
         # Redacted copies for user-visible rendering only (the gateway paints them into Discord/Slack); the raw
         # command still executes after approval and persistence keys off pattern_key.
-        display_command = redact_approval_display(command)
-        display_description = redact_approval_display(description)
+        display_command = _redact_for_approval(command)
+        display_description = _redact_for_approval(description)
         notify_cb = _gateway_notify_cb(session_key)
         if notify_cb is not None:
             # Smart DENY overrides are one-operation decisions, so the UI must not offer a
@@ -1165,8 +1212,8 @@ def _ask_human(spec: _GateSpec, *, command: str, description: str,
     # CLI interactive: single combined prompt, wrapped in the pre/post plugin hooks.
     prompt_command, prompt_description = command, description
     if spec.redact_cli:
-        prompt_command = redact_approval_display(command)
-        prompt_description = redact_approval_display(description)
+        prompt_command = _redact_for_approval(command)
+        prompt_description = _redact_for_approval(description)
     hook_kwargs = dict(command=prompt_command, description=prompt_description, pattern_key=pattern_key,
                        pattern_keys=list(pattern_keys), session_key=session_key, surface="cli")
     approval_context._fire_approval_hook("pre_approval_request", **hook_kwargs)
@@ -1249,7 +1296,7 @@ def _run_approval_gate(
     # ``approvals.mode: off`` is the third bypass source (the Desktop "Approvals: off" toggle writes it); the shell
     # guards honour it, so every action routed through this gate (computer_use, plugin rules, SSH-config writes,
     # dangerous-pattern prompts) must too, or "off" still prompts on those surfaces.
-    if _yolo_active() or approval_context._get_approval_mode() == "off":
+    if _yolo_active() or _ctx("_get_approval_mode")() == "off":
         return _approved()
     session_key = get_current_session_key()
     if is_approved(session_key, pattern_key):
@@ -1366,7 +1413,7 @@ def check_dangerous_command(command: str, env_type: str,
     if blocked is not None:
         return blocked
     unread = hardline_scan_incomplete(command)
-    if _yolo_active() or approval_context._get_approval_mode() == "off":
+    if _yolo_active() or _ctx("_get_approval_mode")() == "off":
         return _scan_incomplete_block(_NO_REVIEWER_BYPASS) if unread else _approved()
     if unread:
         _approval_callback, is_cli, is_gateway, is_ask = _presence(approval_callback)
@@ -1449,7 +1496,7 @@ def check_all_command_guards(command: str, env_type: str,
     if prepared is not None:
         return prepared
 
-    approval_mode = approval_context._get_approval_mode()
+    approval_mode = _ctx("_get_approval_mode")()
     # A command the hardline scan could not finish is human-only: no bypass, allowlist glob,
     # unattended approve-mode or guardian LLM approves it (see _human_decision).
     unread = hardline_scan_incomplete(command)
@@ -1496,6 +1543,15 @@ _EXECUTE_CODE_DESCRIPTION = (
 )
 
 
+def _get_allow_execute_code() -> bool:
+    """``approvals.allow_execute_code`` (fork): the operator pre-trusts execute_code's whole-script prompt.
+    Off by default. In-script Python never passes through any guard, so enabling it trusts every script."""
+    value = _ctx("_get_approval_config")().get("allow_execute_code", False)
+    if isinstance(value, str):
+        return value.strip().lower() in {"true", "1", "yes", "on", "allow"}
+    return bool(value)
+
+
 def _is_local_viewer_turn() -> bool:
     """A local session's turn its viewer submitted, with that viewer there to answer: its frozen launch policy is
     local-interactive, the admission is the viewer's own prompt (not a plugin injection or another producer
@@ -1527,7 +1583,7 @@ def check_execute_code_guard(code: str, env_type: str, has_host_access: bool = F
     # Isolated backends already sandbox the child.
     if _should_skip_container_guards(env_type, has_host_access=has_host_access):
         return _approved()
-    approval_mode = approval_context._get_approval_mode()
+    approval_mode = _ctx("_get_approval_mode")()
     if _yolo_active() or approval_mode == "off":
         return _approved()
 
@@ -1546,6 +1602,11 @@ def check_execute_code_guard(code: str, env_type: str, has_host_access: bool = F
                 "subprocess calls that bypass shell-string approval checks). " + ctx.exec_tail,
                 pattern_key=pattern_key, description=description, outcome="blocked", noun="code",
             )
+        return _approved()
+
+    # Fork: unattended/cron policy above stays authoritative; this opt-in only suppresses the
+    # whole-script prompt on attended gateway/ask surfaces.
+    if _get_allow_execute_code():
         return _approved()
 
     # Only gateway/ask contexts get the one-shot whole-script approval. In an interactive CLI the script's terminal()
@@ -1571,13 +1632,12 @@ def check_execute_code_guard(code: str, env_type: str, has_host_access: bool = F
     # Smart mode: an APPROVE only suppresses the redundant whole-script prompt; the per-call terminal() guards still
     # run independently. The gateway renders the pending payload to Discord/Slack, so the script body is redacted for
     # display; the raw code is what gets assessed and run.
-    from agent.redact import redact_approval_display
     return _human_decision(
         _EXECUTE_CODE_GATE, command=command, description=description, pattern_key=pattern_key,
         pattern_keys=[pattern_key], session_key=session_key,
         approval_callback=approval_callback, is_cli=is_cli, is_gateway=is_gateway, is_ask=is_ask,
         smart=approval_mode == "smart",
-        pending_body=lambda: f"**Code:**\n```python\n{redact_approval_display(code)}\n```",
+        pending_body=lambda: f"**Code:**\n```python\n{_redact_for_approval(code)}\n```",
     )
 
 

@@ -1420,7 +1420,9 @@ class TestGitDestructiveOps:
         ):
             dangerous, _, desc = detect_dangerous_command(cmd)
             assert dangerous is True, f"expected block, got allow for: {cmd}"
-            assert "main/master" in (desc or ""), f"wrong reason for: {cmd} -> {desc}"
+            # `+main` is also a force spelling; upstream's +refspec force rule matches first.
+            expected = ("main/master", "force") if "+" in cmd else ("main/master",)
+            assert any(word in (desc or "") for word in expected), f"wrong reason for: {cmd} -> {desc}"
 
     def test_git_push_force_with_lease_to_feature_branch_not_flagged(self):
         """A force-WITH-LEASE push to a NON-default branch is the routine
@@ -2636,7 +2638,7 @@ class TestApprovalPromptRedaction:
                         return_value=True):
                 with _patch("approval.context._get_approval_mode",
                             return_value="manual"):
-                    with _patch("tools.approval.is_approved", return_value=False):
+                    with _patch("approval.gate.is_approved", return_value=False):
                         # No gateway notify callback registered -> pending fallback.
                         result = check_execute_code_guard(code, "local")
 

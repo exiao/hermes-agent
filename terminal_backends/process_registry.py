@@ -32,8 +32,16 @@ from gateway.systemd_scope import (
     _IS_LINUX, _build_systemd_scope_argv, _is_supervised_gateway_process, _stop_systemd_unit,
     _systemd_run_user_scope_available, systemd_user_bus_env)
 
+from agent.completion_notices.rendering import format_process_notification as _format_process_notification
 from agent.completion_notices.rendering import (
-    format_process_notification, heartbeat_output_tail, is_child_process_notification, should_surface_notification)
+    heartbeat_output_tail, is_child_process_notification, should_surface_notification)
+
+
+def format_process_notification(evt: dict) -> "str | None":
+    """Do not render a recovered process's unknown exit status as ``exit code None`` (#241)."""
+    if evt.get("type") == "completion" and evt.get("exit_code") is None:
+        evt = {**evt, "exit_code": "unavailable"}
+    return _format_process_notification(evt)
 from terminal_backends.process_registry_checkpoint import ProcessCheckpointMixin
 from terminal_backends.process_registry_env_scope import ProcessEnvScopeMixin
 from terminal_backends.process_registry_output_log import ProcessOutputLogMixin, open_output_log, record_exit_command, worker_output_log
@@ -2186,5 +2194,5 @@ def _redact_process_result(result: dict) -> dict:
             value = transform_process_output(value, command=command, returncode=result.get("exit_code"), task_id=task_id)
             result[key] = redact_terminal_output(value, command)
     if isinstance(command, str) and command:
-        result["command"] = redact_sensitive_text(command, code_file=True)
+        result["command"] = redact_sensitive_text(command, code_file=True, force=True)
     return result

@@ -83,7 +83,7 @@ def test_fetch_scoped_env_server_url_wins_over_process_env(monkeypatch, tmp_path
 
     secrets, _ = bw.fetch_bitwarden_secrets(
         access_token="0.fake.token",
-        project_id="proj-uuid",
+        project_id=PROJECT_ID,
         binary=fake_binary,
         use_cache=False,
         server_url="https://vault.profileb.example",
@@ -117,7 +117,7 @@ def test_fetch_scoped_env_drops_process_server_url_when_scope_unset(
 
     bw.fetch_bitwarden_secrets(
         access_token="0.fake.token",
-        project_id="proj-uuid",
+        project_id=PROJECT_ID,
         binary=fake_binary,
         use_cache=False,
         scoped_env={"BWS_ACCESS_TOKEN": "0.fake.token"},
@@ -153,7 +153,7 @@ def test_fetch_scoped_env_excludes_default_profile_provider_secrets(
 
     bw.fetch_bitwarden_secrets(
         access_token="0.fake.token",
-        project_id="proj-uuid",
+        project_id=PROJECT_ID,
         binary=fake_binary,
         use_cache=False,
         scoped_env={"BWS_ACCESS_TOKEN": "0.fake.token"},
@@ -167,14 +167,17 @@ def test_fetch_scoped_env_excludes_default_profile_provider_secrets(
     assert env.get("BWS_ACCESS_TOKEN") == "0.fake.token"
 
 
-def test_fetch_unscoped_env_still_inherits_process_env(monkeypatch, tmp_path):
-    """Single-profile (no scope): the bws child still inherits the full process
-    env so manual shell overrides / proxy vars keep working — unchanged."""
+def test_fetch_unscoped_env_keeps_runtime_basics_but_not_provider_creds(monkeypatch, tmp_path):
+    """Single-profile (no scope): upstream now gives the bws child an allowlisted env
+    (``build_minimal_provider_env``) — manual shell overrides / proxy vars and BWS_*
+    bootstrap knobs still pass through, but post-dotenv provider credentials do not."""
     fake_binary = tmp_path / "bws"
     fake_binary.write_text("")
     payload = _fake_bws_payload([{"key": "SOME_KEY", "value": "v"}])
 
     monkeypatch.setenv("OPENAI_API_KEY", "sk-owner-openai")
+    monkeypatch.setenv("HTTPS_PROXY", "http://proxy.example:3128")
+    monkeypatch.setenv("BWS_PROFILE", "work")
 
     captured = {}
 
@@ -186,13 +189,16 @@ def test_fetch_unscoped_env_still_inherits_process_env(monkeypatch, tmp_path):
 
     bw.fetch_bitwarden_secrets(
         access_token="0.fake.token",
-        project_id="proj-uuid",
+        project_id=PROJECT_ID,
         binary=fake_binary,
         use_cache=False,
         # No scoped_env → single-profile path.
     )
-    # Unscoped path inherits the process env (no isolation boundary to enforce).
-    assert captured["env"].get("OPENAI_API_KEY") == "sk-owner-openai"
+    env = captured["env"]
+    assert env.get("HTTPS_PROXY") == "http://proxy.example:3128"
+    assert env.get("BWS_PROFILE") == "work"
+    assert env.get("BWS_ACCESS_TOKEN") == "0.fake.token"
+    assert "OPENAI_API_KEY" not in env
 
 
 def test_fetch_skips_invalid_env_names(monkeypatch, tmp_path):
@@ -213,7 +219,7 @@ def test_fetch_skips_invalid_env_names(monkeypatch, tmp_path):
 
     secrets, warnings = bw.fetch_bitwarden_secrets(
         access_token="0.t",
-        project_id="p",
+        project_id=PROJECT_ID,
         binary=fake_binary,
         use_cache=False,
     )

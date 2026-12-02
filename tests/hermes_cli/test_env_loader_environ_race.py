@@ -12,8 +12,10 @@ These tests install a racing ``os.environ`` stand-in that drops a key after
 the first full enumeration -- exactly what a concurrent unpin does between
 two of dotenv's per-line ``env.update(os.environ)`` passes. On the pre-fix
 code the second pass raises ``KeyError``; after the fix
-``_load_dotenv_with_fallback`` snapshots the environment once and feeds
-dotenv the frozen copy, so no later pass can observe the deletion.
+``_load_dotenv_with_fallback`` resolves interpolation against one
+``_snapshot_environ`` copy (taken under ``_DOTENV_LOCK``) that tolerates a key
+vanishing between ``keys()`` and ``__getitem__``, so no later pass can observe
+the deletion.
 """
 
 from collections.abc import MutableMapping
@@ -101,6 +103,27 @@ class _RacingEnviron:
             return self[key]
         except KeyError:
             return default
+
+    def __delitem__(self, key):
+        if key in self.writes:
+            del self.writes[key]
+        elif key == self._volatile_key and not self._dropped:
+            self._dropped = True
+        elif key in self._base:
+            del self._base[key]
+        else:
+            raise KeyError(key)
+
+    def pop(self, key, *default):
+        # Upstream's loader pops bridge markers (``os.environ.pop(..., None)``).
+        try:
+            value = self[key]
+        except KeyError:
+            if default:
+                return default[0]
+            raise
+        del self[key]
+        return value
 
     def items(self):
         # Used by _sanitize_loaded_credentials (list(os.environ.items())).
@@ -274,17 +297,26 @@ def test_loader_tolerates_key_deleted_during_initial_snapshot(tmp_path, monkeypa
 
 
 def test_load_dotenv_swap_is_serialized_by_process_lock(tmp_path, monkeypatch):
-    """Concurrent loads should wait for the process-wide os.environ swap lock."""
+    """Concurrent loads wait for the process-wide dotenv publication lock.
+
+    The snapshot + resolve + publish into ``os.environ`` must happen under
+    ``_DOTENV_LOCK`` so two loaders cannot interleave their environ reads and
+    writes (the snapshot would otherwise be torn by the other loader).
+    """
     env_file = _write_interpolating_env(tmp_path)
     entered = threading.Event()
+    real_resolve = env_loader._resolve_dotenv_assignments
 
-    def fake_load_dotenv(**_kwargs):
+    def tracking_resolve(*args, **kwargs):
         entered.set()
-        return True
+        return real_resolve(*args, **kwargs)
 
-    monkeypatch.setattr(env_loader, "load_dotenv", fake_load_dotenv)
+    monkeypatch.setattr(env_loader, "_resolve_dotenv_assignments", tracking_resolve)
+    monkeypatch.setattr(os, "environ", _RacingEnviron({"PATH": "/usr/bin"}, "HERMES_KANBAN_BOARD", "main"))
 
-    env_loader._ENV_LOAD_LOCK.acquire()
+    lock = env_loader.dotenv_publication_lock()
+    assert lock is env_loader._DOTENV_LOCK
+    lock.acquire()
     worker = threading.Thread(
         target=env_loader._load_dotenv_with_fallback,
         kwargs={"path": env_file, "override": True},
@@ -293,7 +325,7 @@ def test_load_dotenv_swap_is_serialized_by_process_lock(tmp_path, monkeypatch):
     try:
         assert not entered.wait(0.05)
     finally:
-        env_loader._ENV_LOAD_LOCK.release()
+        lock.release()
     worker.join(timeout=2)
 
     assert not worker.is_alive()

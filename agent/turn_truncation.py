@@ -162,8 +162,11 @@ def _prompt_filled_window(agent: Any, response: Any) -> Optional[tuple[int, int]
 def normalize_response_for_agent(agent: Any, response: Any) -> Any:
     """One OpenAI-style message from any transport; Anthropic strips the OAuth tool prefix."""
     if agent.api_mode == "anthropic_messages":
+        # Fork: registry_strip — every main-loop tool is offered/registered, so un-prefix ``mcp_`` even
+        # when the OAuth flag is False (the local billing proxy prefixes too; the flag drifts across
+        # re-inits). Resolution checks the offered names first, so a native MCP tool keeps its name.
         return agent._get_transport().normalize_response(
-            response, strip_tool_prefix=agent._is_anthropic_oauth,
+            response, strip_tool_prefix=agent._is_anthropic_oauth, registry_strip=True,
             tool_names=getattr(agent, "valid_tool_names", None),
         )
     return agent._get_transport().normalize_response(response)

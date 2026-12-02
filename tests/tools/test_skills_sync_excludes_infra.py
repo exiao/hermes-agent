@@ -4,8 +4,8 @@ from pathlib import Path
 
 import pytest
 
-from tools.credential_files import _walk_linked_skill_tree
-from tools.environments.file_sync import _is_excluded_skill_remote_path
+from terminal_backends.credential_files import _walk_linked_skill_tree
+from terminal_backends.file_sync import _is_excluded_skill_remote_path
 
 
 def _skill_tree(tmp_path: Path) -> Path:

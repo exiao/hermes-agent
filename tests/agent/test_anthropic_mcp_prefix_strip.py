@@ -100,6 +100,19 @@ class TestAnthropicMcpPrefixStrip:
             result = normalize_response_for_agent(agent, _make_response(_make_tool_use_block("mcp__tool_call")))
         assert result.tool_calls[0].name == "tool_call"
 
+    def test_main_loop_strips_prefix_when_oauth_flag_false(self):
+        """Fork: the main loop passes registry_strip=True, so a prefixed builtin from the local
+        billing proxy (where _is_anthropic_oauth is False) still resolves to the offered tool."""
+        from types import SimpleNamespace as NS
+        from agent.turn_truncation import normalize_response_for_agent
+        agent = NS(api_mode="anthropic_messages", _is_anthropic_oauth=False,
+                   valid_tool_names={"read_file", "mcp_composio_SEARCH"}, _get_transport=self._get_transport)
+        response = _make_response(_make_tool_use_block("mcp__read_file"),
+                                  _make_tool_use_block("mcp_composio_SEARCH", block_id="tc_2"))
+        with patch("tools.registry.registry", _FakeRegistry({"read_file", "mcp_composio_SEARCH"})):
+            result = normalize_response_for_agent(agent, response)
+        assert [tc.name for tc in result.tool_calls] == ["read_file", "mcp_composio_SEARCH"]
+
     def test_offered_bridge_wins_over_gated_registered_mcp_name(self):
         """A registered but unavailable MCP tool cannot steal an offered bridge call."""
         transport = self._get_transport()

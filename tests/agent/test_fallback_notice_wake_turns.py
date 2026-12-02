@@ -59,6 +59,9 @@ def agent_and_notices():
         status_callback=lambda kind, text: shown.append(str(text)),
     )
     agent.compression_enabled = False
+    # Fork: these are upstream's live-notice semantics, i.e. ``agent.announce_fallback: true``.
+    # Flag off (the fork default) buffers the switch line (tests/agent/test_announce_fallback.py).
+    agent._announce_fallback = True
     yield agent, shown
     server.shutdown()
     server.server_close()

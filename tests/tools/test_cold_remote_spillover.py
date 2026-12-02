@@ -9,7 +9,7 @@ from agent.tool_executor import _ToolCallRef, _commit_tool_result, _finalize_too
 from tools.budget_config import BudgetConfig
 from tools import file_tools
 from tools import terminal_tool
-import tools.terminal_tool_lifecycle as lifecycle
+import terminal_backends.lifecycle as lifecycle
 
 
 class FakeRemoteEnvironment:

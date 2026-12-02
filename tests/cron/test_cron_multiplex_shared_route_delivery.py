@@ -155,11 +155,17 @@ def test_live_native_adapter_without_platform_block_is_not_treated_as_disabled()
         {"id": "j"}, Platform.DISCORD, "discord", {"platform": "discord", "chat_id": "C1"},
         {Platform.DISCORD: adapter}, config)
     assert err is None and resolved[2] is adapter and resolved[1].enabled
-    # an explicitly disabled block still vetoes
+    # fork #276: an explicitly disabled block does NOT veto a live (shared) adapter — a routed
+    # secondary disables its own duplicate adapter while the shared one serves it.
     config.platforms = {Platform.DISCORD: PlatformConfig(enabled=False)}
     resolved, err = _resolve_target_transport(
         {"id": "j"}, Platform.DISCORD, "discord", {"platform": "discord", "chat_id": "C1"},
         {Platform.DISCORD: adapter}, config)
+    assert err is None and resolved[2] is adapter and resolved[1].enabled
+    # ...but with no live adapter, the disabled block still rejects.
+    resolved, err = _resolve_target_transport(
+        {"id": "j"}, Platform.DISCORD, "discord", {"platform": "discord", "chat_id": "C1"},
+        {}, config)
     assert resolved is None and "not configured/enabled" in err
 
 

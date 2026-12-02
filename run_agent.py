@@ -1302,11 +1302,20 @@ class AIAgent(
         return getattr(self, "_fallback_index", 0) < len(getattr(self, "_fallback_chain", None) or [])
 
     def _announce_or_buffer_fallback(self, message: str) -> None:
-        """Emit fallback transitions live only when the fork option is enabled."""
+        """Route a fallback switch notice per the fork's ``agent.announce_fallback`` flag.
+
+        On: upstream's live notice (``fallback_notice.announce_fallback_switch``, own status kind,
+        hidden on wake turns). Off (default): buffered with the retry chatter, so a terminal failure
+        flushes it and a recovered turn stays quiet; also held as upstream's hidden notice, so the next
+        watched turn discloses it if the fallback is still serving and no "primary restored" line is
+        posted for a switch the user never saw.
+        """
         if getattr(self, "_announce_fallback", False):
-            self._emit_status(message)
+            from agent.fallback_notice import announce_fallback_switch
+            announce_fallback_switch(self, message)
         else:
             self._buffer_diagnostic_status(message)
+            self._hidden_fallback_notice = message
 
     def _swap_credential(self, entry) -> bool:
         """Keep credential rotation on the configured provider endpoint."""

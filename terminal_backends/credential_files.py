@@ -7,6 +7,7 @@ dirs, and host cache dirs to mount or sync in, at creation and before each comma
 
 from __future__ import annotations
 
+import hashlib
 import logging
 import os
 import posixpath
@@ -20,7 +21,7 @@ from hermes_cli.config import cfg_get
 from hermes_constants import get_hermes_dir, get_hermes_home
 
 from agent.provider_media import GENERATED_SUBDIR, MEDIA_CACHE_MAX_AGE_HOURS
-from agent.skill_utils import EXCLUDED_SKILL_DIRS
+from agent.skill_utils import EXCLUDED_SKILL_DIRS, is_excluded_skill_dir_name
 
 try:  # pragma: no cover - exercised via the fail-closed test below
     from agent.file_safety import get_read_block_error
@@ -28,6 +29,12 @@ except ImportError:
     get_read_block_error = None  # type: ignore[assignment]
 
 logger = logging.getLogger(__name__)
+
+
+def _resolve_hermes_home() -> Path:
+    """Patchable profile-home resolver retained for sync isolation tests/plugins."""
+    return get_hermes_home()
+
 
 # Skill service tokens that are read-denied to the agent (agent.file_safety) yet stay mountable:
 # the google-workspace skill's own sandboxed scripts are their intended consumer. Exact names
@@ -115,6 +122,17 @@ def _read_guard_allows_mount(rel: str, resolved: Path, hermes_home: Path, refusa
         logger.warning(protected, rel)
         return False
     return True
+
+
+def _ssh_profile_remote_hermes_home() -> str:
+    """Return the deterministic SSH Hermes root before an env exists.
+
+    Must match ``SSHEnvironment._remote_hermes_home`` (``<home>/.hermes/profiles/<sha256(home key)>``).
+    """
+    from hermes_constants import hermes_home_key
+
+    scope = hashlib.sha256(hermes_home_key().encode()).hexdigest()
+    return f"~/.hermes/profiles/{scope}"
 
 
 def register_credential_file(relative_path: str, container_base: str = "/root/.hermes") -> bool:
@@ -213,7 +231,7 @@ def _skill_dir_roots(container_base: str) -> Iterator[tuple[Path, str]]:
     project-local at ``<base>/project_skills/<i>`` (own namespace so paths stay stable if external_dirs change).
     """
     base = container_base.rstrip("/")
-    skills_dir = get_hermes_home() / "skills"
+    skills_dir = _resolve_hermes_home() / "skills"
     if skills_dir.is_dir():
         yield skills_dir, f"{base}/skills"
     try:
@@ -277,10 +295,87 @@ def _safe_skills_path(skills_dir: Path) -> str:
 
 
 def iter_skills_files(container_base: str = "/root/.hermes") -> list[dict[str, str]]:
-    """Per-file entries for all skills files (for backends that upload individually)."""
-    return [_mount(item, f"{container_root}/{item.relative_to(host_dir).as_posix()}")
-            for host_dir, container_root in _skill_dir_roots(container_base)
-            for _base, files in _walk_skill_tree(host_dir) for item in files]
+    """Per-file entries for all skill trees, following only contained symlinks."""
+    result: list[dict[str, str]] = []
+    for host_dir, container_root in _skill_dir_roots(container_base):
+        result.extend(_walk_linked_skill_tree(host_dir, container_root))
+    return result
+
+
+def _walk_linked_skill_tree(root: Path, container_root: str) -> list[dict[str, str]]:
+    """Enumerate regular files while following symlinks confined to approved skill trees.
+
+    Profile skills are commonly symlinked into the shared root. Resolved files outside the
+    logical tree are marked upload-only so sync-back can never rewrite another profile.
+    """
+    from hermes_constants import get_default_hermes_root
+
+    entries: list[dict[str, str]] = []
+    boundaries: list[Path] = []
+    for candidate in (root, get_default_hermes_root(_resolve_hermes_home()) / "skills"):
+        try:
+            boundaries.append(candidate.resolve())
+        except (OSError, RuntimeError):
+            pass
+    try:
+        walk_root = root.resolve()
+    except (OSError, RuntimeError):
+        return entries
+    if not boundaries:
+        return entries
+
+    def walk(directory: Path, rel_prefix: str, ancestors: frozenset[Path]) -> None:
+        try:
+            real = directory.resolve()
+        except (OSError, RuntimeError):
+            return
+        if real in ancestors:
+            return
+        ancestors = ancestors | {real}
+        try:
+            children = sorted(directory.iterdir())
+        except OSError:
+            return
+        for item in children:
+            rel = f"{rel_prefix}{item.name}"
+            try:
+                item_real = item.resolve()
+            except (OSError, RuntimeError):
+                continue
+            if item.is_dir() and is_excluded_skill_dir_name(item.name):
+                continue
+            if item.is_symlink() and not any(item_real.is_relative_to(boundary) for boundary in boundaries):
+                logger.warning("skills sync: skipping symlink out of the skills trees: %s", item)
+                continue
+            if item.is_symlink() and item.is_dir() and any(
+                item_real.is_relative_to(boundary)
+                and any(is_excluded_skill_dir_name(part) for part in item_real.relative_to(boundary).parts)
+                for boundary in boundaries
+            ):
+                continue
+            if item_real.is_dir():
+                walk(item, f"{rel}/", ancestors)
+                continue
+            if not item_real.is_file():
+                continue
+            if get_read_block_error is None:
+                logger.error("skills sync: refusing %s — file safety guard unavailable", item)
+                continue
+            try:
+                denied = get_read_block_error(str(item_real))
+            except Exception:
+                logger.exception("skills sync: deny-list check failed for %s", item)
+                continue
+            if denied:
+                logger.warning("skills sync: skipping denied file %s (%s)", item, denied)
+                continue
+            entry = _mount(item_real, f"{container_root}/{rel}")
+            if not item_real.is_relative_to(walk_root):
+                entry["upload_only"] = "1"
+            entries.append(entry)
+
+    walk(root, "", frozenset())
+    return entries
 
 
 # --- Cache directory mounts (documents, images, audio, videos, screenshots) ---
@@ -355,6 +450,30 @@ def _remap_cache_path(path: str, container_base: str, src: str, dst: str, join: 
     return None
 
 
+def _plans_dirs() -> list[Path]:
+    """Root-home plans first, then the active profile's plans (deduped)."""
+    from hermes_constants import get_default_hermes_root
+
+    hermes_home = _resolve_hermes_home()
+    plans_dirs = [get_default_hermes_root(hermes_home) / "plans"]
+    profile_plans = hermes_home / "plans"
+    if profile_plans not in plans_dirs:
+        plans_dirs.append(profile_plans)
+    return plans_dirs
+
+
+def _map_plan_path_to_container(host_path: str, container_base: str) -> Optional[str]:
+    """Map a host plan path into the active remote Hermes profile root."""
+    path = Path(host_path)
+    for plans_dir in _plans_dirs():
+        try:
+            relative = path.relative_to(plans_dir)
+        except ValueError:
+            continue
+        return posixpath.join(container_base.rstrip("/"), "plans", relative.as_posix())
+    return None
+
+
 def map_cache_path_to_container(host_path: str, container_base: str = "/root/.hermes") -> Optional[str]:
     """POSIX container path for a host path under an auto-mounted cache dir, else None.
 
@@ -413,7 +532,21 @@ def to_agent_visible_cache_path(host_path: str, container_base: str = "/root/.he
     (#76577 gap).
     """
     backend = _terminal_backend()
-    if backend in _HOME_RELATIVE_BACKENDS:
+    if backend == "ssh":
+        # SSH is home-relative but each profile gets its own remote root
+        # (SSHEnvironment._remote_hermes_home) so two profiles cannot overwrite
+        # each other's synced trees; plain "~/.hermes" would re-collapse them.
+        try:
+            from terminal_backends.lifecycle import get_active_env
+            active_env = get_active_env("default")
+            container_base = (
+                getattr(active_env, "_remote_hermes_home", None)
+                or _ssh_profile_remote_hermes_home()
+            )
+        except Exception:
+            container_base = _ssh_profile_remote_hermes_home()
+    elif backend in _HOME_RELATIVE_BACKENDS:
+        # daytona/vercel_sandbox sync directly into <remote_home>/.hermes.
         container_base = "~/.hermes"
     elif backend not in ("docker", "modal"):
         try:
@@ -426,7 +559,51 @@ def to_agent_visible_cache_path(host_path: str, container_base: str = "/root/.he
         container_base = str(plugin_base)
 
     mapped = map_cache_path_to_container(host_path, container_base=container_base)
+    if mapped is None:
+        # Plans are synced into the (profile-scoped) Hermes root too; keep plan
+        # paths in card references aligned with that remote location.
+        mapped = _map_plan_path_to_container(host_path, container_base)
     return mapped if mapped is not None else host_path
+
+
+_DIAGRAM_ROOT = "diagrams"
+_DIAGRAM_SUFFIXES = {".png", ".jpg", ".jpeg", ".webp"}
+_DIAGRAM_MAX_BYTES = 2 * 1024 * 1024
+_PLAN_SUFFIXES = {".md", ".txt", ".json", ".yaml", ".yml", ".svg"}
+_PLAN_SKIP_ROOTS = {"archive", "wt-reaper-rescued", "shelved", "babysit-split-backup"}
+
+
+def _is_synced_diagram(item: Path, rel: Path) -> bool:
+    if not rel.parts or rel.parts[0] != _DIAGRAM_ROOT or item.suffix.lower() not in _DIAGRAM_SUFFIXES:
+        return False
+    try:
+        return item.stat().st_size <= _DIAGRAM_MAX_BYTES
+    except OSError:
+        return False
+
+
+def iter_plans_files(container_base: str = "/root/.hermes") -> list[dict[str, str]]:
+    """Read-only plan context for remote workers, root home first then profile home."""
+    container_root = f"{container_base.rstrip('/')}/plans"
+    result: list[dict[str, str]] = []
+    seen: set[str] = set()
+    for plans_dir in _plans_dirs():
+        if plans_dir.is_symlink() or not plans_dir.is_dir():
+            continue
+        for item in plans_dir.rglob("*"):
+            if item.is_symlink() or not item.is_file():
+                continue
+            rel = item.relative_to(plans_dir)
+            if rel.parts and rel.parts[0] in _PLAN_SKIP_ROOTS:
+                continue
+            if item.suffix.lower() not in _PLAN_SUFFIXES and not _is_synced_diagram(item, rel):
+                continue
+            container_path = f"{container_root}/{rel.as_posix()}"
+            if container_path in seen:
+                continue
+            seen.add(container_path)
+            result.append(_mount(item, container_path))
+    return result
 
 
 def iter_cache_files(container_base: str = "/root/.hermes") -> list[dict[str, str]]:

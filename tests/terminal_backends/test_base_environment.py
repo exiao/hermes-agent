@@ -560,3 +560,37 @@ class TestSanitizeTaskIdForPath:
         )
         target.mkdir(parents=True)
         assert target.is_dir()
+
+
+class TestForkSnapshotAndWaitContracts:
+    """Fork contracts ported onto upstream's split BaseEnvironment."""
+
+    def test_delegation_marker_always_rides_the_passthrough_save_restore(self):
+        env = _TestableEnv()
+        env._profile_scoped_passthrough = False
+        assert "HERMES_DELEGATED_CHILD_CONTEXT" in env._snapshot_excluded_passthrough_names()
+        wrapped = env._wrap_command("true", "/tmp")
+        assert "_HERMES_RUNTIME_PASSTHROUGH_HERMES_DELEGATED_CHILD_CONTEXT_PRESENT" in wrapped
+
+    def test_execute_tolerates_a_legacy_wait_for_process_signature(self):
+        """An override without watch_interrupt_tid/output must not TypeError."""
+        seen = {}
+
+        class _LegacyWaitEnv(_TestableEnv):
+            def _wait_for_process(self, proc, timeout=120, *, bounded_capture=False):
+                seen["kwargs"] = {"timeout": timeout, "bounded_capture": bounded_capture}
+                return {"output": "", "returncode": 0}
+
+        env = _LegacyWaitEnv()
+
+        def run_bash(cmd, *, login=False, timeout=120, stdin_data=None):
+            mock = MagicMock()
+            mock.poll.return_value = 0
+            mock.returncode = 0
+            mock.stdout = iter([])
+            return mock
+
+        env._run_bash = run_bash
+        env._snapshot_ready = True
+        env.execute("echo hi")
+        assert "kwargs" in seen

@@ -76,41 +76,44 @@ class TestGitForcePushDetected:
         assert "force" in description.lower(), command
 
     @pytest.mark.parametrize("command", [
-        "git push origin main",
-        "git push --dry-run origin main",
-        "git push -u origin main",
-        "git push --set-upstream origin main",
+        "git push origin feature",
+        "git push --dry-run origin feature",
+        "git push -u origin feature",
+        "git push --set-upstream origin feature",
         "git push origin feature/foo-bar",
         "git push origin feature+f",
-        "git push --follow-tags origin main",
-        "git push --receive-pack=/usr/bin/git-receive-pack origin main",
+        "git push --follow-tags origin feature",
+        "git push --receive-pack=/usr/bin/git-receive-pack origin feature",
         # `-o` takes the rest of the cluster as its value: push option "foo", not `-f`.
-        "git push -ofoo origin main",
+        "git push -ofoo origin feature",
         # a flag inside a quoted push option is the option's text.
-        "git push -o 'note -f' origin main",
+        "git push -o 'note -f' origin feature",
         # a push option's value is not a `+refspec`.
-        "git push -o +foo origin main",
-        "git push --push-option +foo origin main",
-        "git push -o  +foo origin main",
-        "git push --push-option \t+foo origin main",
+        "git push -o +foo origin feature",
+        "git push --push-option +foo origin feature",
+        "git push -o  +foo origin feature",
+        "git push --push-option \t+foo origin feature",
     ])
     def test_an_ordinary_push_stays_unprompted(self, command):
         assert detect_dangerous_command(command) == (False, None, None)
 
 
 class TestGitForcePushScope:
-    """A LATER command's flag belongs to that command, not to the push."""
+    """A LATER command's flag belongs to that command, not to the push.
+
+    Fork: plain pushes target a feature branch here; a push to main/master prompts on its own
+    (approval/detection/fork_policy.py, tests/approval/test_fork_policy.py)."""
 
     @pytest.mark.parametrize("command", [
         "git push -q origin HEAD:wo/x && grep -f patterns.txt log",
-        "git push origin main; pkill -f stale-watcher",
-        "git push origin main | grep -f patterns.txt",
-        "git push origin main && grep -f patterns.txt log",
-        "git push --quiet origin main && git log -f",
+        "git push origin feature; pkill -f stale-watcher",
+        "git push origin feature | grep -f patterns.txt",
+        "git push origin feature && grep -f patterns.txt log",
+        "git push --quiet origin feature && git log -f",
         "git push -q 2>&1 | grep -f patterns.txt",
-        "git push origin main >| log; pkill -f stale-watcher",
-        "git push -o 'a;b' origin main && grep -f patterns.txt",
-        "git push -o a\\;b origin main && grep -f patterns.txt",
+        "git push origin feature >| log; pkill -f stale-watcher",
+        "git push -o 'a;b' origin feature && grep -f patterns.txt",
+        "git push -o a\\;b origin feature && grep -f patterns.txt",
     ])
     def test_a_later_command_flag_is_not_a_force_push(self, command):
         dangerous, _key, description = detect_dangerous_command(command)
@@ -123,5 +126,5 @@ def test_a_run_inside_the_push_segment_does_not_backtrack_exponentially(unit):
     import time
 
     start = time.monotonic()
-    assert detect_dangerous_command("git push origin main " + unit * 200) == (False, None, None)
+    assert detect_dangerous_command("git push origin feature " + unit * 200) == (False, None, None)
     assert time.monotonic() - start < 2
