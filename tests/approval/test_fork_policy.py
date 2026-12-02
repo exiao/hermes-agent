@@ -7,7 +7,7 @@ and the fork/upstream rule interplay in the detector.
 
 import pytest
 
-import approval.gate as gate
+from approval import gate
 from approval import context as approval_context
 from approval.detection import fork_policy
 from approval.detection.patterns import detect_content_rule_keys, detect_dangerous_command

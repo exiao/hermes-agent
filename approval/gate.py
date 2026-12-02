@@ -45,7 +45,7 @@ from approval.prompt import (
 from approval.smart import _smart_verdict
 # Fork policy (protected refs, lease carve-out, clause-scoped self-kill) lives in the detector; the
 # names are re-exported here for callers and tests that reach them through the gate.
-from approval.detection.fork_policy import (  # noqa: F401
+from approval.detection.fork_policy import (
     FORCE_WITH_LEASE_RE as _FORCE_WITH_LEASE_RE, PROTECTED_BRANCHES as _PROTECTED_BRANCHES,
     build_self_term_scan_view as _build_self_term_scan_view,
     is_safe_lease_push_to_feature_branch as _is_safe_lease_push_to_feature_branch,
