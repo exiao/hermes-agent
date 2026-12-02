@@ -1,7 +1,8 @@
 # Gateway and memory-tool PR review patterns
 
 Recurring review findings on fork PRs that (a) suppress or sanitize what tool
-progress shows on a channel (`gateway/run.py` progress callback,
+progress shows on a channel (`gateway/run_turn_progress.py`, the
+`_progress_build_message_with_display_rules` override in `gateway/run.py`,
 `gateway/display_config.py`), (b) change the memory tool's overflow behavior
 (`tools/memory_tool.py` spill-to-pending), or (c) auto-append MEDIA tags to gateway
 replies. The first automated review wave on these PRs is where the real
@@ -14,7 +15,9 @@ A PR that hides "code-bearing" tool output almost always under-scopes the surfac
 Two recurring P1s, both real, both green-CI-invisible:
 
 ### A1. Every tool whose preview echoes raw shell/stdin must be in the suppression set
-`_CODE_BEARING_TOOLS` in `gateway/run.py` is the gate. Authors seed it with the
+The code-bearing tool set is the gate: today an inline
+`{"terminal", "execute_code", "process"}` in
+`gateway/run.py` `_progress_build_message_with_display_rules`. Authors seed it with the
 obvious `{terminal, execute_code}` and miss `process`: its `write`/`submit`
 actions carry raw stdin `data`, and `agent/display.py build_tool_preview()`
 echoes that data (first ~20 chars). So `process(action="submit",
@@ -22,7 +25,7 @@ data="cat ~/.hermes/.env")` falls through to the generic-preview branch and
 posts the command to the channel under hide mode.
 - Verify by reading `build_tool_preview()`: any tool whose branch surfaces
   `command`/`code`/`data`/stdin is part of the terminal surface.
-- Fix: add the tool name to `_CODE_BEARING_TOOLS` (AND the mirrored copy in
+- Fix: add the tool name to that set (AND the mirrored `_CODE_BEARING_TOOLS` in
   `tests/test_tool_friendly_names.py` — the harness duplicates the set).
 
 ### A2-bias. NEVER fix a per-channel leak by changing the GLOBAL default (the live-config-is-shared trap)
@@ -67,13 +70,14 @@ Worse when the adapter declares `supports_code_blocks = True` (renders raw
   Bake-into-tier only when the platform is exclusively customer-facing.
 
 ### A3. Bash-block precedence bug (why a rewritten command STILL leaks raw)
-In `gateway/run.py` `progress_callback()`, `_bash_block` is built and checked
-BEFORE the friendly `_resolved` label whenever the adapter has
-`supports_code_blocks=True` and tool is `terminal`. So `display.tool_display_rewrite`
+The fenced command block (today `TurnRunner._progress_terminal_blocks` in
+`gateway/run_turn_progress.py`) is built and returned BEFORE any friendly label
+whenever the adapter has `supports_code_blocks=True` and tool is `terminal`. So `display.tool_display_rewrite`
 (the "nice previews" config) is bypassed entirely on code-block platforms and the
-raw command wins. A correct hide-mode fix must either (a) not build `_bash_block`
-when hide is on, or (b) reorder so `_resolved` wins. The session shipped (a),
-gated on `hide_code_in_progress`.
+raw command wins. A correct hide-mode fix must either (a) not build the block
+when hide is on, or (b) reorder so the friendly label wins. Current code does
+both in `_progress_build_message_with_display_rules`: a resolved label or
+`hide_code_in_progress` returns before the upstream builder runs.
 
 Regression shapes:
 - progress-callback test: `cb("process", preview='submit "cat ~/.hermes/.env"')`
@@ -152,7 +156,7 @@ Then use it anywhere later code may read the result dict, especially foreground 
 
 #### 2. Apply auto-append to background task paths too
 
-`_run_background_task()` and similar side-task paths can call tools but historically extracted media only from `final_response`. If the background agent calls `send_file` and replies `Sent.`, the `MEDIA:` tag lives only in `result["messages"]`. Route background results through the same auto-append helper before `adapter.extract_media()`.
+`_run_background_task()` (`gateway/run_background.py`) and similar side-task paths can call tools but extract media only from `final_response`. Check whether the path under review calls the auto-append helper; at the time of writing `run_background.py` did not. If the background agent calls `send_file` and replies `Sent.`, the `MEDIA:` tag lives only in `result["messages"]`. Route background results through the same auto-append helper before `adapter.extract_media()`.
 
 Regression shape: fake an `AIAgent.run_conversation()` result with `final_response="Sent."` and a `send_file` tool result `MEDIA:<tmp file>`; assert the stub adapter receives `send_document(<tmp file>)`.
 
@@ -191,10 +195,10 @@ After pushing, reply and resolve each bot thread with the fixing commit and spec
 ## Shared mechanics
 
 - These PRs target `live-config`; each commit body cites a patch note in
-  `~/.hermes/plans/hermes-patches/*.md` (see `FORK_WORKFLOW.md`).
+  `~/.hermes/plans/hermes-patches/*.md` (see `UPDATE_HERMES_WORKFLOW.md`).
 - macOS `nix (macos-latest)` legs are slow on a cold cache. UNSTABLE with only that
   leg in progress and every other check green is not a failure.
 - When a test harness duplicates a constant from the code under test (for example
-  `_CODE_BEARING_TOOLS`), update both, or the harness passes while the code is broken.
+  the code-bearing tool set), update both, or the harness passes while the code is broken.
 - Bots re-post already-resolved findings against the new head after a fix push.
   Check the GraphQL thread state and the live code before acting.
