@@ -19,7 +19,7 @@
  *   node bridge.js --port 3000 --session ~/.hermes/whatsapp/session
  */
 
-import { makeWASocket, DisconnectReason, downloadMediaMessage, getAggregateVotesInPollMessage, decryptPollVote, getKeyAuthor, jidNormalizedUser } from '@whiskeysockets/baileys';
+import { makeWASocket, DisconnectReason, DEFAULT_CONNECTION_CONFIG, fetchLatestBaileysVersion, fetchLatestWaWebVersion, downloadMediaMessage, getAggregateVotesInPollMessage, decryptPollVote, getKeyAuthor, jidNormalizedUser } from '@whiskeysockets/baileys';
 import express from 'express';
 import { useSqliteAuthState } from './auth_state.js';
 import { Boom } from '@hapi/boom';
@@ -31,16 +31,22 @@ import { randomBytes, createHash } from 'crypto';
 import { execFileSync } from 'child_process';
 import { tmpdir } from 'os';
 import qrcode from 'qrcode-terminal';
+import { createInterface } from 'node:readline/promises';
+import { attachPasskeyFlow, loadPasskeySigner } from './passkey_socket.js';
 import { matchesAllowedSender, matchesAllowedUser, matchesInboundWhatsAppGroup, parseAllowedUsers } from './allowlist.js';
 import { createOutboundIdTracker } from './outbound_ids.js';
 import { createDeliveryReceiptTracker } from './delivery_receipts.js';
 import { classifyOwnerMessageGate } from './owner_message_gate.js';
 import { createAntiban } from './antiban.js';
+import { bridgeAuthProof, createBridgeAuthMiddleware } from './bridge_auth.js';
 import {
   addMentions,
   buildPollPayload,
+  createCloseBackoff,
   createReconnectScheduler,
+  createVersionSelector,
   installConsoleStamps,
+  pairCloseFailure,
   buildLocationPayload,
   buildTextSendPayload,
   createBoundedMessageStore,
@@ -55,6 +61,7 @@ import {
   inferMediaType,
   mediaPayloadForFile,
   normalizeWhatsAppId,
+  parseWaVersionOverride,
   pollCreationMessageFromPayload,
   pollUpdateForAggregation,
   raceWithTimeout,
@@ -120,13 +127,43 @@ const AUDIO_CACHE_DIR = process.env.HERMES_AUDIO_CACHE_DIR
 // keeps serving the old behavior forever).
 let SCRIPT_HASH = '';
 try {
-  SCRIPT_HASH = createHash('sha256')
-    .update(readFileSync(fileURLToPath(import.meta.url)))
-    .digest('hex')
-    .slice(0, 16);
+  // bridge_auth.js is in the hash: an adapter must never adopt a bridge whose auth code is stale.
+  const entryPath = fileURLToPath(import.meta.url);
+  const digest = createHash('sha256');
+  for (const sourcePath of [entryPath, path.join(path.dirname(entryPath), 'bridge_auth.js')]) {
+    digest.update(path.basename(sourcePath));
+    digest.update('\0');
+    digest.update(readFileSync(sourcePath));
+    digest.update('\0');
+  }
+  SCRIPT_HASH = digest.digest('hex').slice(0, 16);
 } catch {}
 const PAIR_ONLY = args.includes('--pair-only');
+// Exit status the gateway adapter reads as a non-retryable "pair with a passkey first" (PASSKEY_REQUIRED_EXIT in adapter.py).
+const PASSKEY_REQUIRED_EXIT = 78;
 const PAIR_JSON = args.includes('--pair-json');
+const PASSKEY_BROWSER = getArg('passkey-browser', '');
+let WA_VERSION_OVERRIDE = null;
+try {
+  WA_VERSION_OVERRIDE = parseWaVersionOverride(process.env.WHATSAPP_WEB_VERSION);
+} catch (error) {
+  emitPairEvent({ event: 'error', error: error.message });
+  if (!PAIR_JSON) console.error(error.message);
+  process.exit(1);
+}
+let passkeySigner;
+try {
+  passkeySigner = await loadPasskeySigner(PASSKEY_BROWSER, {
+    pairOnly: PAIR_ONLY, pairJson: PAIR_JSON, isTTY: process.stdin.isTTY,
+  });
+} catch (error) {
+  console.error(error.message);
+  process.exit(1);
+}
+// Per-session secret the adapter spawned us with. Loopback binding does not identify the caller:
+// any local process can POST /send on this port, so every API route demands this bearer and
+// /auth-proof lets the adapter verify a listener knows the secret before handing it over.
+const BRIDGE_TOKEN = process.env.HERMES_WHATSAPP_BRIDGE_TOKEN || '';
 const WHATSAPP_MODE = getArg('mode', process.env.WHATSAPP_MODE || 'self-chat'); // "bot" or "self-chat"
 const WHATSAPP_DM_POLICY = String(process.env.WHATSAPP_DM_POLICY || 'open').trim().toLowerCase();
 const WHATSAPP_GROUP_POLICY = String(process.env.WHATSAPP_GROUP_POLICY || 'pairing').trim().toLowerCase();
@@ -529,9 +566,34 @@ function emitPairEvent(event) {
 
 const scheduleReconnect = createReconnectScheduler(() => startSocket());
 
+const selectWAVersion = createVersionSelector({
+  override: WA_VERSION_OVERRIDE,
+  fetchers: [fetchLatestBaileysVersion, fetchLatestWaWebVersion],
+  fallback: DEFAULT_CONNECTION_CONFIG.version,
+});
+const closeBackoff = createCloseBackoff();
+// What the current socket presented, for close messages and /health.
+let waVersion = { version: null, source: 'not connected yet' };
+let versionRefusals = 0;
+const describeWaVersion = () => `WhatsApp Web ${waVersion.version ? waVersion.version.join('.') : 'unknown'} (${waVersion.source})`;
+
+async function confirmPasskeyCode(code, signal) {
+  const terminal = createInterface({ input: process.stdin, output: process.stdout });
+  try {
+    const answer = await terminal.question(`Does the code ${code} match your phone? [y/N] `, { signal });
+    if (answer.trim().toLowerCase() !== 'y') throw new Error('Owner declined passkey confirmation');
+  } finally {
+    terminal.close();
+  }
+}
+
 async function startSocket() {
+  // Fork: SQLite-backed auth store (mirrors creds/lid-mapping files; preserves auth across crashes).
   authStore ||= await useSqliteAuthState(SESSION_DIR);
   const { state, saveCreds } = authStore;
+  waVersion = await selectWAVersion();
+  const { version } = waVersion;
+  if (!PAIR_JSON) console.log(`Connecting with ${describeWaVersion()}.`);
 
   // Socket event subscriptions do not observe membership changes during a
   // disconnect, so snapshots tied to the previous socket must not survive a
@@ -573,7 +635,29 @@ async function startSocket() {
     if (update && update.id) invalidateGroupMetadata(update.id);
   });
 
+  attachPasskeyFlow(sock, { logger, signAssertion: passkeySigner, confirmCode: confirmPasskeyCode });
   sock.ev.on('connection.update', (update) => {
+    if (update.passkeyRequired && passkeySigner) {
+      if (!PAIR_JSON) console.log('Complete passkey verification in the browser window.');
+    } else if (update.passkeyRequired && !PAIR_ONLY && (connectionState === 'connected' || state.creds.me?.id)) {
+      // A paired gateway session keeps running, whether open or still logging in after a reconnect (rc13
+      // acked and ignored this request before passkey support): exiting with PASSKEY_REQUIRED_EXIT would
+      // park a working gateway as non-retryable. Pair-only still fails so setup never reports a pairing
+      // the server questioned.
+      console.warn('WhatsApp sent a passkey request to an already connected session; ignoring it.');
+    } else if (update.passkeyRequired) {
+      // The dashboard's pairing watcher only understands error events; no signer is ever loaded there.
+      emitPairEvent({ event: 'error', error: 'passkey_required' });
+      console.error('WhatsApp requires passkey verification. Pair with --passkey-browser and a local Chrome/Edge executable.');
+      process.exit(PAIR_ONLY ? 1 : PASSKEY_REQUIRED_EXIT);
+    }
+    if (update.passkeyError) {
+      // Name and message only: the cause (missing browser, cancelled prompt, declined code, failed query)
+      // is what the user needs; assertion and credential bytes never reach the error text.
+      const { name, message } = update.passkeyError;
+      console.error(`WhatsApp passkey verification failed: ${name || 'Error'}: ${message || 'unknown error'}`);
+      process.exit(1);
+    }
     const { connection, lastDisconnect, qr, reachoutTimeLock } = update;
     // Passive server event only: no polling, alerts, or diagnostic sends.
     if (reachoutTimeLock) {
@@ -612,33 +696,53 @@ async function startSocket() {
           console.log('❌ Logged out. Delete session and restart to re-authenticate.');
         }
         process.exit(1);
+      } else if (PAIR_ONLY && pairCloseFailure(reason)) {
+        const error = `${pairCloseFailure(reason, lastDisconnect?.error?.message)} Tried ${describeWaVersion()}.`;
+        emitPairEvent({ event: 'error', error, reason });
+        if (!PAIR_JSON) console.log(`❌ ${error}`);
+        process.exit(1);
       } else {
         // 515 = restart requested (common after pairing) - legit and fast.
         // Everything else uses capped exponential backoff + jitter so a persistent
         // failure (e.g. 405 from a rejected handshake) does not hammer
         // WhatsApp's servers and risk the account being flagged as abusive.
         emitPairEvent({ event: 'disconnected', reason });
+        const { delayMs, refused, hint } = closeBackoff.onClose(reason);
+        versionRefusals = refused;
+        // Fork account-safety guard: jittered exponential backoff on every non-515 close, and a
+        // 12h back-off after RECONNECT_GIVEUP_AFTER straight 405 handshake failures. Use whichever
+        // of the fork plan / upstream 405 backoff is longer.
         const plan = reconnectPlan({ reason, reconnectAttempts, handshakeFailures });
         reconnectAttempts = plan.reconnectAttempts;
         handshakeFailures = plan.handshakeFailures;
-        const { delay } = plan;
-        if (reason === 515) {
-          if (!PAIR_JSON) console.log('↻ WhatsApp requested restart (code 515). Reconnecting...');
-        } else {
-          if (handshakeFailures > RECONNECT_GIVEUP_AFTER) {
-            // Persistent failure: after 10 straight attempts, stop trying for
-            // a full 12h. Anything wrong at this point (stale client, banned
-            // handshake) won't fix itself in minutes, and continuing to retry
-            // only risks the account. Any successful connect resets the count.
-            if (!PAIR_JSON) console.log(`⛔ ${reconnectAttempts} reconnects failed (reason: ${reason}). Backing off for 12h.`);
+        const delay = Math.max(plan.delay, delayMs);
+        if (!PAIR_JSON) {
+          if (reason === 515) {
+            console.log('↻ WhatsApp requested restart (code 515). Reconnecting...');
+          } else if (handshakeFailures > RECONNECT_GIVEUP_AFTER) {
+            // Persistent failure: stop trying for a full 12h. Anything wrong at this point (stale
+            // client, banned handshake) won't fix itself in minutes, and continuing to retry only
+            // risks the account. Any successful connect resets the count.
+            console.log(`⛔ ${reconnectAttempts} reconnects failed (reason: ${reason}; ${describeWaVersion()}). Backing off for 12h.`);
+          } else if (reason === 405) {
+            // A refused build, not a logout: the session stays as it is.
+            console.log(`⚠️  WhatsApp refused ${describeWaVersion()} (405, ${refused} in a row). `
+              + `Reconnecting in ${Math.round(delay / 1000)}s...`);
+            if (hint) {
+              console.log('   The session is kept: a 405 is not a logout, so do not re-pair. ' + (WA_VERSION_OVERRIDE
+                ? 'This build is pinned by whatsapp.web_version in config.yaml: update or remove the pin, then restart the gateway.'
+                : 'Run `hermes update`, or pin a current build with whatsapp.web_version in config.yaml and restart the gateway.'));
+            }
           } else {
-            if (!PAIR_JSON) console.log(`⚠️  Connection closed (reason: ${reason}). Reconnect attempt ${reconnectAttempts} in ${Math.round(delay / 1000)}s...`);
+            console.log(`⚠️  Connection closed (reason: ${reason}). Reconnect attempt ${reconnectAttempts} in ${Math.round(delay / 1000)}s...`);
           }
         }
         scheduleReconnect(delay);
       }
     } else if (connection === 'open') {
       connectionState = 'connected';
+      closeBackoff.onOpen();
+      versionRefusals = 0;
       reconnectAttempts = 0;
       handshakeFailures = 0;
       const connectedUser = sock?.user
@@ -842,8 +946,10 @@ async function startSocket() {
             writeJsonLine({
               event: 'ignored',
               reason: 'self_chat_mode_rejects_non_self',
-              chatId,
-              senderId,
+              // Every other chat on the owner's own account lands here: full ids would turn
+              // bridge.log into a contact and group list (#149860).
+              chatId: redactWhatsAppId(chatId),
+              senderId: redactWhatsAppId(senderId),
             });
           } catch {}
           continue;
@@ -1003,7 +1109,6 @@ async function startSocket() {
 
 // HTTP server
 const app = express();
-app.use(express.json());
 
 // Host-header validation — defends against DNS rebinding.
 // The bridge binds loopback-only (127.0.0.1) but a victim browser on
@@ -1035,6 +1140,24 @@ app.use((req, res, next) => {
   }
   next();
 });
+
+// Challenge-response identity proof: the adapter sends a fresh nonce and no credential, and
+// adopts this listener only when the returned HMAC shows it already holds the session secret.
+// Registered BEFORE the bearer gate so the adapter never discloses the secret to an impostor
+// that bound the port first (it could otherwise replay a reflected bearer as its own proof).
+app.get('/auth-proof', (req, res) => {
+  const challenge = req.headers['x-hermes-bridge-challenge'];
+  if (typeof challenge !== 'string' || !challenge) {
+    return res.status(400).json({ error: 'Missing bridge challenge' });
+  }
+  res.json({ authProof: bridgeAuthProof(BRIDGE_TOKEN, challenge) });
+});
+
+// Every other route (including /health and /messages — inbound text is as sensitive as outbound)
+// requires `Authorization: Bearer <HERMES_WHATSAPP_BRIDGE_TOKEN>`. JSON bodies are parsed only
+// after the gate so an unauthenticated caller cannot drive the body parser.
+app.use(createBridgeAuthMiddleware(BRIDGE_TOKEN));
+app.use(express.json());
 
 // Poll for new messages (long-poll style)
 app.get('/messages', (req, res) => {
@@ -1368,6 +1491,9 @@ app.get('/health', (req, res) => {
     scriptHash: SCRIPT_HASH,
     antiban: antiban.enabled,
     sendReadReceipts: SEND_READ_RECEIPTS,
+    waVersion: waVersion.version ? waVersion.version.join('.') : null,
+    waVersionSource: waVersion.source,
+    versionRefusals,
     // path.resolve, not realpath: the adapter compares against os.path.abspath, which keeps symlinks.
     session: path.resolve(SESSION_DIR),
     capabilities: { outboundMentions: true },
@@ -1392,6 +1518,11 @@ if (PAIR_ONLY) {
     process.exit(1);
   });
 } else {
+  if (!BRIDGE_TOKEN) {
+    // Refusing beats serving: without a secret every local process could read and send as the user.
+    console.error('HERMES_WHATSAPP_BRIDGE_TOKEN is required; start the bridge through `hermes gateway`.');
+    process.exit(1);
+  }
   const server = app.listen(PORT, '127.0.0.1', () => {
     console.log(`🌉 WhatsApp bridge listening on port ${PORT} (mode: ${WHATSAPP_MODE})`);
     console.log(`📁 Session stored in: ${SESSION_DIR}`);

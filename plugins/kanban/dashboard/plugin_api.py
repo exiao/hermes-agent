@@ -56,14 +56,12 @@ _BOARD_Q = Query(None, description="Kanban board slug (omit for current)")
 # --- Connection / board helpers ---------------------------------------------
 
 def _ws_upgrade_authorized(ws: WebSocket) -> bool:
-    """Authorize a WS upgrade via the dashboard's canonical gate (``web_server_chat._ws_auth_ok``:
-    ``?token=`` / ``?ticket=`` / ``?internal=``) so this endpoint can never drift from core
-    auth; accepts when the dashboard isn't importable (bare-FastAPI test harness)."""
-    try:
-        from hermes_cli import web_server_chat as _ws
-    except Exception:
-        return True
-    return bool(_ws._ws_auth_ok(ws))
+    """Authorize a WS upgrade via the dashboard's canonical gates, the same pair every core WS
+    route runs: ``_ws_auth_ok`` (``?token=`` / ``?ticket=`` / ``?internal=``) and
+    ``_ws_request_is_allowed`` (Host/Origin + loopback-peer guard)."""
+    from hermes_cli import web_server_chat as _ws
+
+    return bool(_ws._ws_auth_ok(ws)) and bool(_ws._ws_request_is_allowed(ws))
 
 
 def _normalize_slug_or_400(slug: str) -> Optional[str]:
@@ -97,11 +95,12 @@ def _existing_board_slug(slug: str) -> str:
 
 
 def _conn(board: Optional[str] = None):
-    """Connect to the already-normalised board; connect auto-initializes once.
+    """Connect to the already-normalised ``board`` (``None`` = active).
 
-    Calling ``init_db`` here forced the migration/integrity path on every
-    dashboard read and contended live writers under the long busy timeout.
-    """
+    ``connect`` runs the schema/migration pass and the integrity probe the first time
+    this process opens a path (so a fresh install still self-heals on its first
+    request) and skips them afterwards. Calling ``init_db`` here forced that pass on
+    every request: on a large board a full ``PRAGMA integrity_check`` per API call."""
     return kbc.connect(board=board)
 
 
@@ -362,23 +361,20 @@ def _compute_task_diagnostics(
     # (hundreds of tasks), but we can add pagination / filtering later
     # if profiling shows it's a hotspot.
     row_ids = [r["id"] for r in rows]
-    events_by_task: dict[str, list] = {tid: [] for tid in row_ids}
-    for chunk in _sqlite_chunks(row_ids, _SQLITE_IN_CHUNK_SIZE):
-        placeholders = ",".join(["?"] * len(chunk))
-        for ev_row in conn.execute(
-            f"SELECT * FROM task_events WHERE task_id IN ({placeholders}) ORDER BY id",
-            tuple(chunk),
-        ).fetchall():
-            events_by_task.setdefault(ev_row["task_id"], []).append(ev_row)
-    runs_by_task: dict[str, list] = {tid: [] for tid in row_ids}
-    for chunk in _sqlite_chunks(row_ids, _SQLITE_IN_CHUNK_SIZE):
-        placeholders = ",".join(["?"] * len(chunk))
-        for run_row in conn.execute(
-            f"SELECT * FROM task_runs WHERE task_id IN ({placeholders}) ORDER BY id",
-            tuple(chunk),
-        ).fetchall():
-            runs_by_task.setdefault(run_row["task_id"], []).append(run_row)
+    # Chunked IN-lists (fork): one query per <=500 ids stays under SQLite's
+    # host-parameter limit on large boards.
+    def _rows_by_task(query: str) -> dict[str, list]:
+        by_task: dict[str, list] = {tid: [] for tid in row_ids}
+        for chunk in _sqlite_chunks(row_ids, _SQLITE_IN_CHUNK_SIZE):
+            for row in conn.execute(query.format(task_filter=f"task_id IN ({_placeholders(chunk)})"), tuple(chunk)):
+                by_task[row["task_id"]].append(row)
+        return by_task
 
+    # Liveness rules use tasks.last_heartbeat_at. The partial index skips the
+    # heartbeat log while preserving arrival order within each card's history.
+    events_by_task = _rows_by_task(
+        "SELECT * FROM task_events WHERE {task_filter} AND kind != 'heartbeat' ORDER BY task_id, id")
+    runs_by_task = _rows_by_task("SELECT * FROM task_runs WHERE {task_filter} ORDER BY id")
     graph_by_task: dict[str, dict] = {}
     for chunk in _sqlite_chunks(row_ids, _SQLITE_IN_CHUNK_SIZE):
         graph_by_task.update(kanban_db.task_graph_contexts(conn, chunk))

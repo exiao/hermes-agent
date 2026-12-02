@@ -94,3 +94,42 @@ def test_project_linked_worktree_requires_primary_git_repo(kanban_conn, tmp_path
 
     with pytest.raises(ValueError, match="not .*inside a git repo"):
         kb.create_task(kanban_conn, title="Add login", project_id=proj.slug)
+
+
+@pytest.mark.parametrize("child_kind,child_path", [
+    ("dir", "other"), ("dir", "relative/repo"), ("scratch", "repo"), ("worktree", "repo"),
+])
+def test_dir_source_task_links_only_a_dir_child_in_the_same_directory(
+        tmp_path, monkeypatch, child_kind, child_path):
+    """The DB boundary re-checks the handoff: a direct ``create_task`` caller naming a ``dir``
+    source task cannot attach its project to another, relative or non-``dir`` workspace (and a
+    scratch child is not upgraded into a project worktree)."""
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    (tmp_path / "other").mkdir()
+    path = child_path if child_path.startswith("relative") else str(tmp_path / child_path)
+    for name in ("home-owner", "home-filer"):
+        (tmp_path / name).mkdir()
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path / "home-owner"))
+    conn = kbc.connect(db_path=tmp_path / "kanban.db")
+    try:
+        with pdb.connect_closing() as pconn:
+            project_id = pdb.create_project(pconn, name="Governed", primary_path=str(repo))
+        parent = kb.create_task(conn, title="steward card", project_id=project_id,
+                                workspace_kind="dir", workspace_path=str(repo))
+        monkeypatch.setenv("HERMES_HOME", str(tmp_path / "home-filer"))
+        if child_path.startswith("relative") or child_kind == "worktree":
+            # Fork guard: an unresolvable persistent workspace (relative path, or a worktree
+            # outside any git repo) is refused at create time rather than filed unlinked.
+            with pytest.raises(ValueError):
+                kb.create_task(conn, title="child", project_id=project_id,
+                               project_source_task_id=parent,
+                               workspace_kind=child_kind, workspace_path=path)
+            return
+        child = kb.get_task(conn, kb.create_task(
+            conn, title="child", project_id=project_id, project_source_task_id=parent,
+            workspace_kind=child_kind, workspace_path=path))
+        assert (child.project_id, child.workspace_kind, child.workspace_path, child.branch_name) == (
+            None, child_kind, path, None)
+    finally:
+        conn.close()

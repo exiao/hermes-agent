@@ -780,7 +780,7 @@ interface UnionAgentRow {
   /** Credential-free metadata Electron enumerates alongside the name — the
    *  only source of a REMOTE row's title, since profiles.list is asked of the
    *  active gateway alone. */
-  profileMetadata?: Pick<RosterRow, 'display_name' | 'has_avatar' | 'title' | 'ui_meta'>
+  profileMetadata?: Pick<RosterRow, 'description' | 'display_name' | 'has_avatar' | 'title' | 'ui_meta'>
   /** False when the source lists the profile but does not serve it. */
   reachable?: boolean
   targetProfile?: string
@@ -952,17 +952,21 @@ async function reconcileBotMeta(rows: RosterRow[], fetchedAt: number): Promise<v
   )
 }
 
-export function useRoster() {
-  const activeConnectionId = useValue(host.state.connectionId)
-
-  return useQuery({
+/** The live roster query for one connection: the Bots pane's `useRoster` and the headless
+ *  publisher (`roster-publisher.ts`) observe the same cache entry with the same polling. */
+export function rosterQueryOptions(activeConnectionId: null | string | undefined) {
+  return {
     queryKey: [...ROSTER_KEY, activeConnectionId],
     queryFn: () => fetchRosterSnapshot(activeConnectionId),
     refetchInterval: 5000,
     staleTime: 5000,
     retry: ROSTER_QUERY_RETRY,
-    retryDelay: attempt => Math.min(15000, 1000 * 2 ** attempt)
-  })
+    retryDelay: (attempt: number) => Math.min(15000, 1000 * 2 ** attempt)
+  }
+}
+
+export function useRoster() {
+  return useQuery(rosterQueryOptions(useValue(host.state.connectionId)))
 }
 
 /** Fill the live connection's roster cache entry without mounting the Bots
@@ -1255,7 +1259,7 @@ function claimableRowHandle(bot: Partial<RosterRow>): string {
 
 /** Mark each default row whose source also lists a real `hermes` profile, so
  *  that profile keeps @hermes and the roster never shows two (the backend's
- *  `tools/bot_mode_probe._handle` applies the same rule). Rows group by
+ *  `bots/roster_probe._handle` applies the same rule). Rows group by
  *  connection; rows without one are the active source. */
 export function claimDefaultHandles<T extends Partial<RosterRow>>(rows: T[]): T[] {
   const taken = new Set(
@@ -1393,7 +1397,7 @@ export function newBotChat(bot: RosterRow) {
     host.notify?.({
       kind: 'error',
       message:
-        getPluginCtx()?.i18n?.t('bot.openAnotherChatUnsupported') ?? 'Update Hermes Desktop to open another Bot chat.'
+        getPluginCtx()?.i18n?.t('bot.openAnotherChatUnsupported') ?? 'Update Hermes Desktop to open another bot chat.'
     })
 
     return
@@ -1405,7 +1409,7 @@ export function newBotChat(bot: RosterRow) {
     host.notify?.({
       kind: 'error',
       message:
-        getPluginCtx()?.i18n?.t('bot.openAnotherChatUnsupported') ?? 'Update Hermes Desktop to open another Bot chat.'
+        getPluginCtx()?.i18n?.t('bot.openAnotherChatUnsupported') ?? 'Update Hermes Desktop to open another bot chat.'
     })
 
     return

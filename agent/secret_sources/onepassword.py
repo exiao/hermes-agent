@@ -23,8 +23,10 @@ from typing import Dict, List, Optional, Tuple
 from agent.secret_sources._cache import CachedFetch, SecretCache, fingerprint as _fingerprint
 from agent.secret_sources.base import (
     ErrorKind, FetchResult, SecretSource, classify_cli_error, coerce_float,
-    get_source_environment, is_valid_env_name,
+    build_minimal_provider_env, get_source_environment, is_valid_env_name,
 )
+from agent.secret_sources.registry import overrides_existing
+from hermes_constants import is_launch_only_env_key
 
 logger = logging.getLogger(__name__)
 
@@ -164,9 +166,14 @@ def find_op(binary_path: str = "") -> Optional[Path]:
 
 def _scrub(text: str) -> str:
     """Full ECMA-48 ANSI strip (so a control sequence can't hide text after a redaction marker) + trim."""
-    from tools.ansi_strip import strip_ansi
+    from utils.text import strip_ansi
 
     return strip_ansi(text).replace("\x1b", "").strip()
+
+
+_OP_AUTH_PATH_VARS = frozenset({
+    "HOME", "USERPROFILE", "APPDATA", "LOCALAPPDATA", "XDG_CONFIG_HOME", "XDG_RUNTIME_DIR",
+})
 
 
 def _op_child_env(
@@ -176,34 +183,21 @@ def _op_child_env(
     auth_env: Optional[dict[str, str]] = None,
     isolated_home: Optional[Path] = None,
 ) -> dict[str, str]:
-    """Build a minimal allowlisted environment for the ``op`` child process."""
+    """Build a minimal allowlisted environment for the ``op`` child process.
+
+    The shared base keeps proxy / CA-bundle vars so op works behind a corporate proxy. Fork:
+    a named multiplexed profile (``include_process_auth=False``) must not inherit the process
+    owner's 1Password identity: neither ``OP_*`` vars, ``OP_SESSION_*`` desktop/interactive
+    sessions, nor the auth path vars that point ``op`` at a desktop/session config dir."""
     source_env = get_source_environment()
-    env: dict[str, str] = {}
-    auth_path_vars = {
-        "HOME",
-        "USERPROFILE",
-        "APPDATA",
-        "LOCALAPPDATA",
-        "XDG_CONFIG_HOME",
-        "XDG_RUNTIME_DIR",
-    }
-    for key in _OP_ENV_ALLOWLIST:
-        # A named multiplexed profile (include_process_auth=False) must not
-        # inherit the process owner's 1Password identity: neither OP_* vars nor
-        # the auth PATH vars that point `op` at a desktop/session config dir.
-        if not include_process_auth and (
-            key.startswith("OP_") or key in auth_path_vars
-        ):
-            continue
-        val = source_env.get(key)
-        if val is not None:
-            env[key] = val
-    # Desktop / interactive session credentials belong to the process profile.
-    # A named multiplexed profile must not inherit them.
-    if include_process_auth:
-        for key, val in source_env.items():
-            if key.startswith("OP_SESSION_"):
-                env[key] = val
+    extra = (
+        {k: v for k, v in source_env.items() if k.startswith("OP_SESSION_")}
+        if include_process_auth else {}
+    )
+    env = build_minimal_provider_env(source_env, allow_env=_OP_ENV_ALLOWLIST, extra_env=extra)
+    if not include_process_auth:
+        for key in [k for k in env if k.startswith("OP_") or k in _OP_AUTH_PATH_VARS]:
+            env.pop(key, None)
     if isolated_home is not None:
         isolated = Path(isolated_home)
         env["HOME"] = str(isolated)
@@ -363,14 +357,28 @@ def _missing_binary_error(binary_path: str) -> str:
             "(https://developer.1password.com/docs/cli/get-started/) or set secrets.onepassword.binary_path.")
 
 
+def skip_reason(name: str, *, token_env: str, override_existing: bool, preserve: frozenset) -> str:
+    """Why ``name`` is never applied, decided before any ``op`` call; ``""`` when it would be.
+    The one guard ``sync --apply`` and the ``sync`` dry-run share, so both fetch the same refs."""
+    if name == token_env:
+        return "token var"
+    if is_launch_only_env_key(name):
+        return "launch-only"
+    if os.environ.get(name) and not overrides_existing(name, override_existing, preserve):
+        return "already set"
+    return ""
+
+
 def apply_onepassword_secrets(
     *, enabled: bool, env: Optional[dict[str, str]] = None, account: str = "",
     service_account_token_env: str = _DEFAULT_TOKEN_ENV, binary_path: str = "",
     override_existing: bool = True, cache_ttl_seconds: float = 300, home_path: Optional[Path] = None,
+    preserve: frozenset = frozenset(),
 ) -> FetchResult:
     """Resolve configured ``op://`` references and set them on ``os.environ``
     (``hermes secrets onepassword sync --apply``). Never raises. Refs already
-    satisfied by the env (when ``override_existing`` is false) and the token var
+    satisfied by the env (``override_existing`` false, or the name in ``preserve``,
+    ``secrets.preserve_existing``) and the token var
     are skipped *before* fetching, so ``op`` never runs for a discarded value."""
     result = FetchResult()
     if not enabled:
@@ -380,8 +388,8 @@ def apply_onepassword_secrets(
     result.warnings.extend(warnings)
 
     def _guarded(name: str) -> bool:
-        """True when ``name`` must not be applied (token var or env already set)."""
-        return name == service_account_token_env or (not override_existing and bool(os.environ.get(name)))
+        return bool(skip_reason(name, token_env=service_account_token_env,
+                                override_existing=override_existing, preserve=preserve))
 
     result.skipped.extend(n for n in valid if _guarded(n))
     refs_to_fetch = {n: ref for n, ref in valid.items() if not _guarded(n)}

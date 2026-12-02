@@ -69,7 +69,7 @@ def test_postprocess_uses_profile_scoped_root_before_ssh_env_exists(monkeypatch,
 
 def test_concurrent_image_results_preserve_shared_remote_sync_state(monkeypatch, tmp_path):
     from tools import image_generation_tool
-    from tools.environments import file_sync
+    from terminal_backends import file_sync
 
     hermes_home = tmp_path / ".hermes"
     image_dir = hermes_home / "cache" / "images"

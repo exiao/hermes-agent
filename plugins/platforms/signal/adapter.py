@@ -33,7 +33,7 @@ from gateway.platforms.event import MessageEvent, MessageType, ProcessingOutcome
 from gateway.platforms.helpers import redact_phone
 from gateway.platforms.helpers import cancel_task
 from gateway.platforms.media_cache import mime_for_ext
-from tools.audio_container import CONTAINER_TO_EXT, sniff_container
+from speech.audio_container import CONTAINER_TO_EXT, sniff_container
 from plugins.platforms.signal.signal_format import markdown_to_signal
 from plugins.platforms.signal.signal_rate_limit import (
     SIGNAL_BATCH_PACING_NOTICE_THRESHOLD, SIGNAL_MAX_ATTACHMENTS_PER_MSG, SIGNAL_RATE_LIMIT_MAX_ATTEMPTS,
@@ -78,7 +78,7 @@ def _parse_comma_list(value: str) -> list[str]:
 
 def _guess_extension(data: bytes) -> str:
     """Guess file extension from magic bytes. WEBP is claimed before the shared audio/AV sniffer
-    (it shares RIFF with WAVE); tools/audio_container.py owns MP3-vs-ADTS-AAC disambiguation."""
+    (it shares RIFF with WAVE); speech/audio_container.py owns MP3-vs-ADTS-AAC disambiguation."""
     for magic, ext in _MAGIC_EXTENSIONS:
         if data.startswith(magic):
             return ext
@@ -559,17 +559,38 @@ class SignalAdapter(BasePlatformAdapter):
         reply_to_author = self._extract_quote_author(quote_data)
         reply_to_media_summary = self._describe_quoted_attachments(quote_data)
         reply_to_media_paths = self._resolve_quoted_media_paths(reply_to_id, chat_id)
+        source = self.build_source(
+            chat_id=chat_id, chat_name=group_info.get("groupName") if group_info else sender_name,
+            chat_type="group" if is_group else "dm", user_id=sender,
+            user_name=sender_name or sender, user_id_alt=sender_uuid if sender_uuid else None,
+            chat_id_alt=group_id if is_group else None)
         attachments_data = data_message.get("attachments", [])
         media_urls, media_types = [], []
-        if attachments_data and not getattr(self, "ignore_attachments", False):
+        # The fetch copies a sender-chosen file into Hermes' cache (AAC is remuxed through ffmpeg): only the
+        # gateway's explicit True permits it (dm_allow_from misses pairing and global allowlists). signal-cli
+        # has already stored it unless its daemon runs with --ignore-attachments. The text still dispatches so
+        # the runner applies denial/pairing.
+        fetch_allowed: Optional[bool] = None  # asked once, only when there is something to fetch
+
+        def _may_fetch() -> bool:
+            nonlocal fetch_allowed
+            if fetch_allowed is None:
+                # source.is_bot (bot_users) so a peer bot gets the gateway's bot verdict (loop-guard cooldown).
+                fetch_allowed = self._is_sender_authorized(sender, source.chat_type, chat_id, is_bot=source.is_bot) is True
+                if not fetch_allowed:
+                    logger.debug("Signal: skipping attachments for unauthorized sender %s", redact_phone(sender))
+            return fetch_allowed
+
+        if attachments_data and not getattr(self, "ignore_attachments", False) and _may_fetch():
             media_urls, media_types = await self._collect_attachments(attachments_data)
         own_media_types = list(media_types)  # the message's type ignores the quote (a text reply is not a photo burst)
         if quote_data and not getattr(self, "ignore_attachments", False):
             # The agent should SEE the quoted image, not only read its name: attach it like a new
             # one. Our own sends resolve to the original file; anything else (the user's photo, or
             # one of ours from before a restart) uses the thumbnail the sender's app put on the quote.
+            # The thumbnail fetch copies sender-chosen bytes into the cache: same authorization gate.
             quoted_images = [p for p in reply_to_media_paths if _is_image_ext(Path(p).suffix)]
-            if not quoted_images:
+            if not quoted_images and quote_data.get("attachments") and _may_fetch():
                 quoted_images = await self._fetch_quoted_thumbnails(quote_data)
                 reply_to_media_paths = reply_to_media_paths or quoted_images
             for path in quoted_images:
@@ -582,11 +603,6 @@ class SignalAdapter(BasePlatformAdapter):
             logger.debug("Signal: skipping contentless envelope from %s (%d attachments)", redact_phone(sender),
                          len(own_media_types))
             return
-        source = self.build_source(
-            chat_id=chat_id, chat_name=group_info.get("groupName") if group_info else sender_name,
-            chat_type="group" if is_group else "dm", user_id=sender,
-            user_name=sender_name or sender, user_id_alt=sender_uuid if sender_uuid else None,
-            chat_id_alt=group_id if is_group else None)
         # First matching MIME prefix wins; everything else (application/*, text/*, unknown) is a DOCUMENT
         # so run.py's document-context injection surfaces the cached path.
         msg_type = MessageType.TEXT if not own_media_types else next(
@@ -1226,26 +1242,35 @@ class SignalAdapter(BasePlatformAdapter):
         return (raw["sender"], raw["timestamp_ms"]) if ok else None
 
     def _reactions_enabled(self, event: MessageEvent = None) -> bool:
-        """SIGNAL_REACTIONS env gate, then the DM allowlist: reactions fire before run.py's auth gate,
-        so an unauthorized contact's 👀 would otherwise reveal a listening bot."""
+        """SIGNAL_REACTIONS env gate, then the DM allowlist and the gateway's own authorization check:
+        reactions fire before run.py's auth gate, so an unauthorized contact's 👀 would otherwise reveal
+        a listening bot. The default "*" allowlist defers to GATEWAY_ALLOWED_USERS / pairing."""
         if str(_sig_secret("SIGNAL_REACTIONS", "true")).lower() in {"false", "0", "no"}:
             return False
-        sender = getattr(getattr(event, "source", None), "user_id", None) if event is not None else None
-        return not (sender and "*" not in self.dm_allow_from and sender not in self.dm_allow_from)
+        source = getattr(event, "source", None)
+        sender = getattr(source, "user_id", None)
+        if not sender:
+            return True
+        if "*" not in self.dm_allow_from and sender not in self.dm_allow_from:
+            return False
+        return self._is_sender_authorized(sender, source.chat_type, source.chat_id,
+                                          is_bot=bool(getattr(source, "is_bot", False))) is not False
 
     async def on_processing_start(self, event: MessageEvent) -> None:
         """React with 👀 when processing begins."""
         if self._reactions_enabled(event) and (target := self._extract_reaction_target(event)):
-            await self.send_reaction(event.source.chat_id, "👀", *target)
+            event._signal_eyes_sent = await self.send_reaction(event.source.chat_id, "👀", *target)
 
     async def on_processing_complete(self, event: MessageEvent, outcome: ProcessingOutcome) -> None:
-        """Swap 👀 for ✅/❌; on CANCELLED the 👀 stays to keep reflecting "in progress" (matches Telegram)."""
-        if outcome == ProcessingOutcome.CANCELLED or not self._reactions_enabled(event):
+        """Swap 👀 for ✅/❌; on CANCELLED the 👀 stays to keep reflecting "in progress" (matches Telegram).
+        Keyed on the 👀 actually sent: the gateway check can flip mid-turn (the message that trips a bot's
+        loop-guard budget passes it at start), so re-asking it here would strand that 👀."""
+        if outcome == ProcessingOutcome.CANCELLED or not getattr(event, "_signal_eyes_sent", False):
             return
         if not (target := self._extract_reaction_target(event)):
             return
         await self.remove_reaction(event.source.chat_id, *target)
-        if emoji := _OUTCOME_REACTION.get(outcome):
+        if self._reactions_enabled(event) and (emoji := _OUTCOME_REACTION.get(outcome)):
             await self.send_reaction(event.source.chat_id, emoji, *target)
 
     async def get_chat_info(self, chat_id: str) -> dict[str, Any]:

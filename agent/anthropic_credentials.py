@@ -27,7 +27,7 @@ from typing import Any, Dict, Optional
 
 from hermes_constants import get_hermes_home
 from agent.secret_scope import current_secret_scope as _current_secret_scope
-from utils import atomic_json_write, base_url_hostname
+from utils import atomic_json_write, base_url_host_matches, base_url_hostname
 from agent.secret_scope import get_secret as _get_secret
 
 logger = logging.getLogger(__name__)
@@ -220,6 +220,13 @@ def is_rotation_consumed_uncommitted(secret: Any, *, source_path: Optional[Path]
         if fingerprint in _SPENT_ROTATION_FINGERPRINTS:
             return True
     return fingerprint in _read_spent_rotation_sidecar(source_path)
+
+
+def entry_rotation_is_spent(entry: Any) -> bool:
+    """True when *entry*'s access or refresh token belongs to a rotation that was spent but not committed."""
+    source_path = spent_rotation_source_path(getattr(entry, "source", None))
+    return any(is_rotation_consumed_uncommitted(secret, source_path=source_path)
+               for secret in (getattr(entry, "refresh_token", None), getattr(entry, "access_token", None)))
 
 
 # ── Claude Code credentials (Keychain / ~/.claude/.credentials.json) ──
@@ -875,24 +882,10 @@ def _resolve_anthropic_pool_token(
         token = (getattr(entry, "access_token", None) or "").strip()
         if not token:
             continue
-        # ``load_pool()`` re-seeds pool rows from the singleton files, so a
-        # rotation that was consumed upstream but never committed comes back
-        # here looking healthy.  Enumeration is deliberately read-only
-        # (refresh=False), which means nothing on this path would otherwise
-        # notice that the credential is spent.  Singleton-backed sources also
-        # consult the durable sidecar registry: the failed commit may have
-        # happened in a DIFFERENT process, whose process-local verdict this
-        # interpreter never saw.
-        entry_source_path = spent_rotation_source_path(getattr(entry, "source", None))
-        if is_rotation_consumed_uncommitted(
-            token, source_path=entry_source_path
-        ) or is_rotation_consumed_uncommitted(
-            getattr(entry, "refresh_token", None), source_path=entry_source_path
-        ):
-            logger.debug(
-                "Skipping Anthropic pool entry %s: rotated-but-uncommitted credential",
-                getattr(entry, "id", "?"),
-            )
+        # load_pool() re-seeds rows from the singleton files, so a spent-but-uncommitted rotation
+        # (possibly from another process) looks healthy here.
+        if entry_rotation_is_spent(entry):
+            logger.debug("Skipping Anthropic pool entry %s: rotated-but-uncommitted credential", getattr(entry, "id", "?"))
             continue
         return token
 
@@ -1032,6 +1025,14 @@ def resolve_anthropic_token(*, model: Optional[str] = None) -> Optional[str]:
             return _available_anthropic_token(resolved_claude_token, model)
 
     return None
+
+def native_anthropic_fallback_token(base_url: Any, *, model: Optional[str] = None) -> str:
+    """``resolve_anthropic_token()`` for a native-anthropic route that has no key of its own, except
+    at an Azure Foundry host: it rejects Claude Code OAuth tokens and must get its Azure key (#154242)."""
+    if base_url_host_matches(str(base_url or ""), "azure.com"):
+        return ""
+    return resolve_anthropic_token(model=model) or ""
+
 
 def run_oauth_setup_token() -> Optional[str]:
     """Run 'claude setup-token' interactively; the resulting token or None. FileNotFoundError if no 'claude' CLI."""
