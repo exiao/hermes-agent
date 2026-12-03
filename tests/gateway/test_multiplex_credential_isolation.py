@@ -68,13 +68,13 @@ class TestMcpInterpolationUsesScope:
             ss.reset_secret_scope(tok)
 
     def test_interpolation_unset_keeps_placeholder(self, monkeypatch):
-        from tools.mcp_tool_config import _interpolate_env_vars
+        from tools.mcp.config import _interpolate_env_vars
         monkeypatch.delenv("UNSET_MCP_VAR", raising=False)
         # multiplex off: unset var keeps literal placeholder (legacy behavior)
         assert _interpolate_env_vars("${UNSET_MCP_VAR}") == "${UNSET_MCP_VAR}"
 
     def test_interpolation_off_reads_environ(self, monkeypatch):
-        from tools.mcp_tool_config import _interpolate_env_vars
+        from tools.mcp.config import _interpolate_env_vars
         monkeypatch.setenv("MY_MCP_TOKEN", "env-token")
         # multiplex off: legacy os.environ resolution
         assert _interpolate_env_vars("${MY_MCP_TOKEN}") == "env-token"
@@ -176,7 +176,7 @@ class TestProfilePathResolutionUnderMultiplexScope:
 
         from gateway.run import _profile_runtime_scope
         from hermes_constants import get_hermes_home
-        from tools.thread_context import propagate_context_to_thread
+        from tools.context import propagate_context_to_thread
 
         _prof_a, prof_b = self._profiles(tmp_path)
         seen = {}

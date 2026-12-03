@@ -1242,7 +1242,7 @@ async def _download_video(video_url: str, destination: Path, max_retries: int = 
     destination.parent.mkdir(parents=True, exist_ok=True)
 
     async def _ssrf_redirect_guard(response):
-        from tools.url_safety import async_is_safe_url, redirect_target_from_response
+        from utils.url_safety import async_is_safe_url, redirect_target_from_response
         redirect_url = redirect_target_from_response(response)
         if redirect_url and not await async_is_safe_url(redirect_url):
             raise ValueError(

@@ -40,7 +40,7 @@ class TestToolResolution:
         from unittest.mock import patch as _patch
 
         from model_tools import get_tool_definitions
-        from tools.tool_search import ToolSearchConfig
+        from tools.deferral import ToolSearchConfig
 
         # Pin the RESOLUTION contract independent of deferral policy —
         # #97979 defers process_manage by default (legacy defer: [] override).

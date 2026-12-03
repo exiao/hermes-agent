@@ -3,7 +3,7 @@
 import asyncio
 from unittest.mock import AsyncMock, MagicMock
 
-from tools.environments import modal as modal_env
+from terminal_backends import modal as modal_env
 
 
 def _make_env():

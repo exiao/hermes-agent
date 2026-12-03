@@ -16,7 +16,7 @@ from tools.environments.file_sync import quoted_purge_command, synced_subtree_ro
 
 def test_synced_subtree_roots_cover_every_sync_source():
     """Every non-credential source in iter_sync_files lives under a purge root."""
-    from tools.credential_files import _CACHE_DIRS
+    from terminal_backends.credential_files import _CACHE_DIRS
 
     roots = synced_subtree_roots("/root/.hermes")
 
@@ -52,7 +52,7 @@ def test_purge_never_targets_hermes_home_itself():
 
 def test_purge_excludes_credential_paths():
     """Credentials interleave with runtime state; their parents are not sync-owned."""
-    from tools.credential_files import get_credential_file_mounts
+    from terminal_backends.credential_files import get_credential_file_mounts
 
     roots = synced_subtree_roots("/root/.hermes")
     for entry in get_credential_file_mounts():

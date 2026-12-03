@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import pytest
 
-from tools.delegate_tool import _delegation_fallback_chain
+from agent.subagents.spawn import _delegation_fallback_chain
 
 
 CHAIN = [

@@ -243,12 +243,12 @@ class TestVideoToolsetRegistration:
     def test_in_core_tools(self):
         """video_analyze ships in _HERMES_CORE_TOOLS (video toolset enabled by
         default — see patch note enable-video-toolset-default.md)."""
-        from toolsets import _HERMES_CORE_TOOLS
+        from tools.toolsets import _HERMES_CORE_TOOLS
         assert "video_analyze" in _HERMES_CORE_TOOLS
 
     def test_in_video_toolset_definition(self):
         """Toolset 'video' should contain video_analyze."""
-        from toolsets import TOOLSETS
+        from tools.toolsets import TOOLSETS
         assert "video" in TOOLSETS
         assert "video_analyze" in TOOLSETS["video"]["tools"]
 

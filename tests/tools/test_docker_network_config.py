@@ -32,7 +32,7 @@ def test_container_config_carries_docker_network(monkeypatch):
     monkeypatch.setenv("TERMINAL_DOCKER_NETWORK", "false")
     config = terminal_tool._get_env_config()
 
-    from tools.terminal_tool_backends import _container_config_from_config
+    from terminal_backends.backends import _container_config_from_config
 
     cc = _container_config_from_config(config)
 

@@ -312,7 +312,7 @@ class TestBlockingApprovalE2E:
 
     def test_blocking_approval_approve_once(self):
         """check_all_command_guards blocks until resolve_gateway_approval is called."""
-        from tools.approval import (
+        from approval.gate import (
             register_gateway_notify, unregister_gateway_notify,
             resolve_gateway_approval, check_all_command_guards,
         )
@@ -330,7 +330,7 @@ class TestBlockingApprovalE2E:
         result_holder = [None]
 
         def agent_thread():
-            from tools.approval_context import reset_current_session_key, set_current_session_key
+            from approval.context import reset_current_session_key, set_current_session_key
 
             token = set_current_session_key(session_key)
             os.environ["HERMES_GATEWAY_SESSION"] = "1"
@@ -366,7 +366,7 @@ class TestBlockingApprovalE2E:
 
     def test_blocking_approval_deny(self):
         """check_all_command_guards returns BLOCKED when denied."""
-        from tools.approval import (
+        from approval.gate import (
             register_gateway_notify, unregister_gateway_notify,
             resolve_gateway_approval, check_all_command_guards,
         )
@@ -384,7 +384,7 @@ class TestBlockingApprovalE2E:
         result_holder = [None]
 
         def agent_thread():
-            from tools.approval_context import reset_current_session_key, set_current_session_key
+            from approval.context import reset_current_session_key, set_current_session_key
 
             token = set_current_session_key(session_key)
             os.environ["HERMES_GATEWAY_SESSION"] = "1"

@@ -509,7 +509,7 @@ def _recover_format_errors(
     if (
         classified.reason == FailoverReason.invalid_encrypted_content
         and agent.api_mode != "codex_responses"
-        and not _retry.invalid_encrypted_content_retry_attempted
+        and _retry.invalid_encrypted_content_retry_visit != route_visit(agent)
     ):
         removed = 0
         for batch in (messages, api_messages if isinstance(api_messages, list) else []):
@@ -517,7 +517,7 @@ def _recover_format_errors(
                 if isinstance(_m, dict) and _m.get("role") == "assistant" and _m.pop("reasoning_details", None):
                     removed += 1
         if removed:
-            _retry.invalid_encrypted_content_retry_attempted = True
+            _retry.invalid_encrypted_content_retry_visit = route_visit(agent)
             _vlines(agent, "⚠️  Provider rejected replayed reasoning, stripped it and retrying...")
             logger.warning("%sForeign reasoning replay recovery: stripped %d message(s)", agent.log_prefix, removed)
             return True

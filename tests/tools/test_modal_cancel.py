@@ -14,7 +14,7 @@ import threading
 
 import pytest
 
-from tools.environments.base import BaseEnvironment
+from terminal_backends.environment import BaseEnvironment
 
 modal_env = pytest.importorskip("tools.environments.modal")
 
@@ -464,7 +464,7 @@ def _live_cancel_cycle(inner_command: str, name: str):
 
     Returns ``(result, still_usable, state, elapsed)``.
     """
-    from tools.interrupt import set_interrupt
+    from tools.context import set_interrupt
 
     pytest.importorskip("modal")
 

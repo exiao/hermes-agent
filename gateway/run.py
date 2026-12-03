@@ -3502,7 +3502,7 @@ def format_reply_pointer(event, message_text: str) -> str:
         who = " your previous message" if getattr(event, "reply_to_is_own_message", False) else ""
         return f'[Replying to{who}: "{reply_snippet}"]\n\n{message_text}'
 
-    from tools.credential_files import to_agent_visible_cache_path
+    from terminal_backends.credential_files import to_agent_visible_cache_path
 
     media_paths = []
     for path in getattr(event, "reply_to_media_paths", None) or []:

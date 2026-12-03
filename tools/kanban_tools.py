@@ -1145,7 +1145,7 @@ def _handle_create(args: dict, **kw) -> str:
     # Prefer the request-scoped api_server origin binding over HERMES_SESSION_ID: the env
     # var is clobbered with a subagent's internal id whenever a child agent is constructed
     # in-process, which would stamp — and later wake — the wrong session.
-    from tools.async_delegation import _current_origin_session_id
+    from agent.subagents.background import _current_origin_session_id
     session_id = (args.get("session_id") or _current_origin_session_id()
                   or os.environ.get("HERMES_SESSION_ID"))
     # Workspace sharing is always explicit: omitted fields mean a fresh scratch workspace

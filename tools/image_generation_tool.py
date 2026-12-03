@@ -349,7 +349,7 @@ def _agent_visible_cache_path(host_path: str, env: Any) -> str | None:
         return None
 
     try:
-        from tools.credential_files import map_cache_path_to_container
+        from terminal_backends.credential_files import map_cache_path_to_container
 
         return map_cache_path_to_container(host_path, container_base=cache_base)
     except Exception as exc:

@@ -28,7 +28,7 @@ def _install_counting_stubs(monkeypatch, skills):
         calls["skills"] += 1
         return list(skills)
 
-    import tools.credential_files as cf
+    from terminal_backends import credential_files as cf
     monkeypatch.setattr(cf, "iter_skills_files", fake_iter_skills_files)
     monkeypatch.setattr(cf, "get_credential_file_mounts", lambda *_a, **_kw: [])
     return calls
@@ -332,7 +332,7 @@ def test_real_symlink_retarget_across_profiles_is_upload_only(monkeypatch, tmp_p
     shared_skill = _write_skill(shared_skills, "shared-skill", "shared body")
 
     monkeypatch.setenv("HERMES_HOME", str(profile_home))
-    import tools.credential_files as cf
+    from terminal_backends import credential_files as cf
     monkeypatch.setattr(cf, "get_credential_file_mounts", lambda *_a, **_kw: [])
     monkeypatch.setattr(cf, "_resolve_hermes_home", lambda: profile_home)
 

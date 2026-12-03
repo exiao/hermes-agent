@@ -2524,7 +2524,7 @@ def _resolve_worker_terminal_config(
     """Return the assignee profile's backend, mount, cwd and backend source."""
     if not hermes_home:
         return None, False, None, False
-    from tools.terminal_scope import TerminalPolicyUnavailable, build_profile_terminal_scope
+    from terminal_backends.terminal_scope import TerminalPolicyUnavailable, build_profile_terminal_scope
 
     try:
         from hermes_constants import reset_hermes_home_override, set_hermes_home_override

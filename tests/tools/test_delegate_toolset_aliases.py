@@ -12,7 +12,7 @@ import logging
 import unittest
 from unittest.mock import patch
 
-from tools.delegate_tool import _normalize_toolset_names
+from agent.subagents.spawn import _normalize_toolset_names
 from tools.registry import ToolRegistry
 
 
