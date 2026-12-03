@@ -1188,11 +1188,6 @@ class WhatsAppAdapter(WhatsAppBehaviorMixin, BasePlatformAdapter):
     async def _bridge_unavailable(self) -> Optional[str]:
         return "Not connected" if not self._running or not self._http_session else (await self._check_managed_bridge_exit() or None)
 
-    @staticmethod
-    def _bridge_send_timeout(chat_id: str) -> int:
-        """Leave paced group requests enough time to reach the bridge's serialized sender."""
-        return 120 if chat_id.endswith("@g.us") else 30
-
     async def _post_bridge_message(self, path: str, payload: dict[str, Any], *, timeout: float) -> SendResult:
         """POST to the bridge; 200 → SendResult(messageId, raw_response), else the error text."""
         try:
@@ -1218,9 +1213,7 @@ class WhatsAppAdapter(WhatsAppBehaviorMixin, BasePlatformAdapter):
                 payload: dict[str, Any] = {"chatId": chat_id, "message": chunk}
                 if reply_to and idx == 0:
                     payload["replyTo"] = reply_to  # Reply-to on the first chunk only.
-                result = await self._post_bridge_message(
-                    "send", payload, timeout=self._bridge_send_timeout(chat_id)
-                )
+                result = await self._post_bridge_message("send", payload, timeout=30)
                 if not result.success:
                     return SendResult(success=False, error=result.error)
                 last_message_id = result.message_id
@@ -1236,8 +1229,7 @@ class WhatsAppAdapter(WhatsAppBehaviorMixin, BasePlatformAdapter):
     @_needs_bridge
     async def edit_message(self, chat_id: str, message_id: str, content: str, *, finalize: bool = False) -> SendResult:
         try:
-            target = to_whatsapp_jid(chat_id)
-            async with self._bridge_req("post", "edit", self._bridge_send_timeout(target), json={"chatId": target, "messageId": message_id, "message": content}) as resp:
+            async with self._bridge_req("post", "edit", 15, json={"chatId": to_whatsapp_jid(chat_id), "messageId": message_id, "message": content}) as resp:
                 return SendResult(success=True, message_id=message_id) if resp.status == 200 else SendResult(success=False, error=await resp.text())
         except Exception as e:
             return SendResult(success=False, error=str(e))
@@ -1262,9 +1254,7 @@ class WhatsAppAdapter(WhatsAppBehaviorMixin, BasePlatformAdapter):
     async def send_poll(self, chat_id: str, question: str, options: list[str], *, selectable_count: int = 1) -> SendResult:
         """Native WhatsApp poll (low-level transport primitive; approval UX stays gateway-owned)."""
         payload: dict[str, Any] = {"chatId": to_whatsapp_jid(chat_id), "question": question, "options": list(options or []), "selectableCount": selectable_count}
-        return await self._post_bridge_message(
-            "send-poll", payload, timeout=self._bridge_send_timeout(payload["chatId"])
-        )
+        return await self._post_bridge_message("send-poll", payload, timeout=30)
 
     async def send_clarify(self, chat_id: str, question: str, choices: Optional[list], clarify_id: str, session_key: str,
                            metadata: Optional[dict[str, Any]] = None) -> SendResult:
@@ -1285,9 +1275,7 @@ class WhatsAppAdapter(WhatsAppBehaviorMixin, BasePlatformAdapter):
         except Exception as e:
             return SendResult(success=False, error=str(e))
         payload.update({k: v for k, v in (("name", name), ("address", address)) if v})
-        return await self._post_bridge_message(
-            "send-location", payload, timeout=self._bridge_send_timeout(payload["chatId"])
-        )
+        return await self._post_bridge_message("send-location", payload, timeout=30)
 
     async def send_image(self, chat_id: str, image_url: str, caption: Optional[str] = None, reply_to: Optional[str] = None,
                          metadata: Optional[dict[str, Any]] = None) -> SendResult:
@@ -1711,10 +1699,6 @@ _YAML_BRIDGE = (  # (yaml key, env var, kind) for apply_yaml_bridge
     ("group_policy", "WHATSAPP_GROUP_POLICY", "lower"), ("mention_patterns", "WHATSAPP_MENTION_PATTERNS", "json"),
     ("free_response_chats", "WHATSAPP_FREE_RESPONSE_CHATS", "csv"), ("allow_from", "WHATSAPP_ALLOWED_USERS", "csv"),
     ("group_allow_from", "WHATSAPP_GROUP_ALLOWED_USERS", "csv"),
-    # Fork: group-metadata cache + group send throttle (rate-overlimit ban avoidance).
-    ("group_meta_ttl_ms", "WHATSAPP_GROUP_META_TTL_MS", "str"),
-    ("group_meta_timeout_ms", "WHATSAPP_GROUP_META_TIMEOUT_MS", "str"),
-    ("group_send_delay_ms", "WHATSAPP_GROUP_SEND_DELAY_MS", "str"),
 )
 
 
@@ -1770,7 +1754,6 @@ def register(ctx) -> None:
         platform_hint=_PLATFORM_HINT,
         # Baileys bridge supports /edit.
         display_tier="medium",
-        display_overrides={"hide_code_in_progress": True},
         env_overrides=gateway_env.ENV_OVERRIDES,
         env_enable_credentials=gateway_env.ENV_ENABLE_CREDENTIALS, **gateway_env.AUTHZ,
     )
