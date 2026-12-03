@@ -3485,7 +3485,7 @@ def _quoted_media_path_valid_on_backend(host_path: str) -> bool:
     if os.environ.get("TERMINAL_ENV", "local") in ("local", "docker"):
         return True
     try:
-        from tools.environments.file_sync import iter_sync_files
+        from terminal_backends.file_sync import iter_sync_files
 
         return any(host == host_path and remote == host_path for host, remote in iter_sync_files())
     except Exception:
