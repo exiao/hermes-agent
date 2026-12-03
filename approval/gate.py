@@ -83,11 +83,10 @@ def _redact_for_approval(text: str) -> str:
     """Fork: upstream's approval display redaction plus the full known-key-prefix pass, forced on
     (approval prompts, plugin hooks and pending results must never show a live key)."""
     from agent.redact import redact_approval_display, redact_sensitive_text
-    shown = redact_approval_display(text or "")
     try:
-        return redact_sensitive_text(shown, force=True)
-    except Exception:  # a redactor failure must never break the approval or show the raw text
-        return "[redaction failed]" if shown else shown
+        return redact_sensitive_text(redact_approval_display(text or ""), force=True)
+    except Exception:  # a redactor failure must never break the approval or show a raw key:
+        return re.sub(r"\S{16,}", "***", text or "")  # mask long tokens, keep the command readable
 
 
 def prompt_dangerous_approval(command: str, description: str, **kwargs):

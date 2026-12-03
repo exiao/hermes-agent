@@ -53,6 +53,13 @@ class TestRedactForApproval:
         """The person approving must see the real target, not ``***``."""
         assert gate._redact_for_approval(command) == command
 
+    def test_redactor_failure_keeps_command_readable_and_masks_long_tokens(self, monkeypatch):
+        def boom(text, *, force=False, **_):
+            raise RuntimeError("redactor down")
+        monkeypatch.setattr("agent.redact.redact_sensitive_text", boom)
+        out = gate._redact_for_approval(f"rm -rf /tmp/x && echo {self.SECRET}")
+        assert out == "rm -rf /tmp/x && echo ***"
+
     def test_plain_text_unchanged(self):
         assert gate._redact_for_approval("git status") == "git status"
 

@@ -562,13 +562,21 @@ class TestEnvFileParsing:
     def test_named_profile_never_inherits_root_channel_credentials(self, tmp_path, inherit_root_env):
         """Shared API keys are inherited; a messaging bot token in the root .env is not."""
         (tmp_path / ".env").write_text(
-            "OPENAI_API_KEY=sk-shared-root\nTELEGRAM_BOT_TOKEN=123:root-bot\n", encoding="utf-8")
+            "OPENAI_API_KEY=sk-shared-root\nTELEGRAM_BOT_TOKEN=123:root-bot\n"
+            "TWILIO_ACCOUNT_SID=AC-root\nEMAIL_PASSWORD=root-inbox\n", encoding="utf-8")
         profile_home = tmp_path / "profiles" / "alpha"
         profile_home.mkdir(parents=True)
         (profile_home / ".env").write_text("", encoding="utf-8")
         scope = ss.build_profile_secret_scope(profile_home)
         assert scope.get("OPENAI_API_KEY") == "sk-shared-root"
-        assert "TELEGRAM_BOT_TOKEN" not in scope
+        for key in ("TELEGRAM_BOT_TOKEN", "TWILIO_ACCOUNT_SID", "EMAIL_PASSWORD"):
+            assert key not in scope, key
+
+    def test_inherit_switch_is_off_under_test_isolation_and_on_otherwise(self, tmp_path, monkeypatch):
+        monkeypatch.delenv("HERMES_TEST_INHERIT_ROOT_ENV", raising=False)
+        assert ss._profiles_inherit_root_env(tmp_path) is False  # suite marker set by conftest
+        monkeypatch.delenv("HERMES_TEST_ISOLATION")
+        assert ss._profiles_inherit_root_env(tmp_path) is True  # production default
 
     def test_named_profile_cannot_opt_itself_into_root_env(self, tmp_path, inherit_root_env):
         """The switch is read from the root config.yaml only: a profile's own config
