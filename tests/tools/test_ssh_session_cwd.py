@@ -5,6 +5,8 @@ These regressions exercise an existing environment and a later command reading
 the raw session record, neither of which creates a new environment.
 """
 
+import os
+
 import pytest
 
 import hermes_constants
@@ -65,10 +67,13 @@ def test_late_registration_keeps_file_execution_in_backend_namespace(
 
 @pytest.mark.parametrize("env_type, raw_cwd, backend_cwd", CASES)
 def test_recorded_session_cwd_is_coerced_without_changing_explicit_remote_workdir(
-    env_type, raw_cwd, backend_cwd
+    env_type, raw_cwd, backend_cwd, monkeypatch
 ):
     task_id = "session-example"
     terminal_tool.record_session_cwd(task_id, raw_cwd)
+    if env_type == "local":
+        # Fork: a local session cwd that no longer exists is dropped; pretend HOST_HOME exists.
+        monkeypatch.setattr(terminal_tool.os.path, "isdir", lambda path: path == HOST_HOME or os.path.isdir(path))
 
     assert terminal_tool._resolve_command_cwd(
         workdir=None,

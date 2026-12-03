@@ -16,11 +16,28 @@ timestamp), and the FTS trigram index multiplied the cost.
 path to the same rule.
 """
 
-from hermes_state import SessionDB
+from persistence.sqlite.conversation._store.messages import append_messages_batch
+from persistence.sqlite.conversation._store.sessions import create_session
+from tests.fixtures.storage_holder import raw_holder
+from tests.gateway.fixtures.storage_handles import close_storage_handles, storage_handle
+
+
+class _Store:
+    """The holder-level batch writer under the old ``SessionDB`` call shape these tests use."""
+
+    def __init__(self, tmp_path):
+        self.holder = raw_holder(storage_handle(tmp_path))
+
+    def create_session(self, *, session_id, source):
+        create_session(self.holder, session_id=session_id, source=source)
+
+    def append_messages_batch(self, *, session_id, messages):
+        # The agent re-sends the same message dicts, carrying the row stamps the first write left.
+        return append_messages_batch(self.holder, session_id, messages)
 
 
 def _rows(db, session_id):
-    with db._read_ctx() as conn:
+    with db.holder._read_ctx() as conn:
         return conn.execute(
             "SELECT role, content, timestamp, active FROM messages "
             "WHERE session_id = ? ORDER BY id",
@@ -30,7 +47,7 @@ def _rows(db, session_id):
 
 def _deactivate(db, session_id):
     """Simulate compaction: active=0, compacted=1."""
-    db._execute_write(
+    db.holder._execute_write(
         lambda conn: conn.execute(
             "UPDATE messages SET active = 0, compacted = 1 WHERE session_id = ?",
             (session_id,),
@@ -39,7 +56,7 @@ def _deactivate(db, session_id):
 
 
 def test_batch_repersist_after_deactivation_does_not_duplicate(tmp_path):
-    db = SessionDB(db_path=tmp_path / "state.db")
+    db = _Store(tmp_path)
     session_id = "sess-batch-dedup"
     db.create_session(session_id=session_id, source="test")
 
@@ -82,7 +99,7 @@ def test_repeated_compaction_cycles_stay_flat(tmp_path):
     compaction deactivated it too, and the cycle repeated — which is how a
     long-lived session reaches thousands of copies of one message.
     """
-    db = SessionDB(db_path=tmp_path / "state.db")
+    db = _Store(tmp_path)
     session_id = "sess-batch-dedup-repeat"
     db.create_session(session_id=session_id, source="test")
 
@@ -100,7 +117,7 @@ def test_repeated_compaction_cycles_stay_flat(tmp_path):
 
 def test_distinct_message_after_compaction_still_inserts(tmp_path):
     """Dropping the active filter must not suppress genuinely new messages."""
-    db = SessionDB(db_path=tmp_path / "state.db")
+    db = _Store(tmp_path)
     session_id = "sess-batch-dedup-new"
     db.create_session(session_id=session_id, source="test")
 

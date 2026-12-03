@@ -3741,13 +3741,6 @@ class GatewayRunner(
         skipped the detached-conversation rule and sent an old conversation's replies to the chat.)"""
         return self._delivery_adapter_for(source)
 
-    async def _load_transcript_for_source(self, session_id: str, source: SessionSource) -> list:
-        """Read a routed conversation from the same profile store that owns its writes."""
-        if not getattr(getattr(self, "config", None), "multiplex_profiles", False):
-            return await self.async_session_store.load_transcript(session_id)
-        async with _async_profile_runtime_scope(self._resolve_profile_home_for_source(source)):
-            return await self.async_session_store.load_transcript(session_id)
-
     async def _hmwa_prepare_turn(self, event, source, session_entry, session_key,
                                  quick_key, run_generation):
         """Run upstream turn preparation under the routed profile's DB and secret scope."""

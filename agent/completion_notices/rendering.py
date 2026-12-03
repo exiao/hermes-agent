@@ -573,6 +573,8 @@ def format_process_notification(evt: dict) -> str | None:
             f"{attribution}Command: {_cmd}\nMatched output:\n{evt.get('output', '')}"
             + (f"\n({_sup} earlier matches were suppressed by rate limit)" if _sup else "") + "]")
     _exit = evt.get("exit_code", "?")
+    if _exit is None:  # fork (#241): a recovered process whose status is lost is not "exit None"
+        _exit = "unavailable"
     _out = evt.get("output", "")
     _signal = ", SIGTERM" if _exit in {-15, 143, "-15", "143"} else ""
     # A subagent-owned process's full output belongs in the child's transcript, not as

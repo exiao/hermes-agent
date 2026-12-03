@@ -79,8 +79,10 @@ def _runner_for(adapter, ctx):
     from gateway.run_turn_runner import TurnRunner
 
     class _StubGatewayRunner:
-        def _adapter_for_source(self, source):
+        def _delivery_adapter_for(self, source):
             return adapter
+
+        _adapter_for_source = _delivery_adapter_for
 
     return TurnRunner(_StubGatewayRunner(), ctx)
 

@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from terminal_backends.process_registry import format_process_notification
+from agent.completion_notices.rendering import format_process_notification
 
 
 def _completion(**over):
