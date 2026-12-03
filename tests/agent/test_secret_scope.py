@@ -524,13 +524,12 @@ class TestEnvFileParsing:
         assert "hit" not in ran  # failed closed before calling fetch()
         assert "LEGACY_KEY" not in scope
 
-    def test_named_profile_inherits_shared_root_env(self, tmp_path, monkeypatch):
+    def test_named_profile_inherits_shared_root_env(self, tmp_path, inherit_root_env):
         """With the fork default (switch on), a named profile
         with an empty (or partial) .env still sees shared root ~/.hermes/.env
         secrets in its scope — mirroring load_hermes_dotenv's root-then-profile
         merge. Without this, /model provider detection (which reads through
         get_secret) would miss a shared root OPENAI_API_KEY."""
-        monkeypatch.delenv("HERMES_PROFILES_INHERIT_ROOT_ENV", raising=False)  # fork default: on
         # Layout: tmp_path is the root home; tmp_path/profiles/alpha is the
         # named profile. get_default_hermes_root(profile_home) → tmp_path.
         (tmp_path / ".env").write_text(
@@ -548,10 +547,10 @@ class TestEnvFileParsing:
         assert scope.get("OPENAI_API_KEY") == "sk-shared-root"  # inherited
         assert scope.get("SHARED_TOKEN") == "profile-override"  # profile wins
 
-    def test_named_profile_isolated_from_root_env_when_disabled(self, tmp_path, monkeypatch):
-        """HERMES_PROFILES_INHERIT_ROOT_ENV=0 restores upstream's contract: a named
-        profile's scope holds only its own files."""
-        monkeypatch.setenv("HERMES_PROFILES_INHERIT_ROOT_ENV", "0")
+    def test_named_profile_isolated_from_root_env_when_disabled(self, tmp_path, inherit_root_env):
+        """``profiles.inherit_root_env: false`` in the root config.yaml restores upstream's
+        contract: a named profile's scope holds only its own files."""
+        (tmp_path / "config.yaml").write_text("profiles:\n  inherit_root_env: false\n", encoding="utf-8")
         (tmp_path / ".env").write_text("OPENAI_API_KEY=sk-shared-root\n", encoding="utf-8")
         profile_home = tmp_path / "profiles" / "alpha"
         profile_home.mkdir(parents=True)
@@ -560,9 +559,8 @@ class TestEnvFileParsing:
         assert "OPENAI_API_KEY" not in scope
         assert scope.get("SHARED_TOKEN") == "profile-own"
 
-    def test_named_profile_never_inherits_root_channel_credentials(self, tmp_path, monkeypatch):
+    def test_named_profile_never_inherits_root_channel_credentials(self, tmp_path, inherit_root_env):
         """Shared API keys are inherited; a messaging bot token in the root .env is not."""
-        monkeypatch.delenv("HERMES_PROFILES_INHERIT_ROOT_ENV", raising=False)  # fork default: on
         (tmp_path / ".env").write_text(
             "OPENAI_API_KEY=sk-shared-root\nTELEGRAM_BOT_TOKEN=123:root-bot\n", encoding="utf-8")
         profile_home = tmp_path / "profiles" / "alpha"
@@ -572,14 +570,14 @@ class TestEnvFileParsing:
         assert scope.get("OPENAI_API_KEY") == "sk-shared-root"
         assert "TELEGRAM_BOT_TOKEN" not in scope
 
-    def test_named_profile_cannot_opt_itself_into_root_env(self, tmp_path, monkeypatch):
-        """The switch is read from the process env only: a profile's own .env
-        naming it never overrides an operator's opt-out."""
-        monkeypatch.setenv("HERMES_PROFILES_INHERIT_ROOT_ENV", "0")
+    def test_named_profile_cannot_opt_itself_into_root_env(self, tmp_path, inherit_root_env):
+        """The switch is read from the root config.yaml only: a profile's own config
+        naming it never overrides the operator's opt-out."""
+        (tmp_path / "config.yaml").write_text("profiles:\n  inherit_root_env: false\n", encoding="utf-8")
         (tmp_path / ".env").write_text("OPENAI_API_KEY=sk-shared-root\n", encoding="utf-8")
         profile_home = tmp_path / "profiles" / "alpha"
         profile_home.mkdir(parents=True)
-        (profile_home / ".env").write_text("HERMES_PROFILES_INHERIT_ROOT_ENV=1\n", encoding="utf-8")
+        (profile_home / "config.yaml").write_text("profiles:\n  inherit_root_env: true\n", encoding="utf-8")
         assert "OPENAI_API_KEY" not in ss.build_profile_secret_scope(profile_home)
 
     def test_default_profile_does_not_double_load_root(self, tmp_path):

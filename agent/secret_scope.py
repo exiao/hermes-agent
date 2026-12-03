@@ -426,7 +426,7 @@ def build_profile_secret_scope(hermes_home: Path, *, process_home: Optional[bool
     as ``get_secret`` reads that key from ``os.environ``, and a line naming one sees that value."""
     secrets = load_env_file(Path(hermes_home) / ".env")
     home = Path(hermes_home)
-    if home.parent.name == "profiles" and _profiles_inherit_root_env():
+    if home.parent.name == "profiles" and _profiles_inherit_root_env(home.parent.parent):
         # Fork: a named profile layers the shared root .env under its own, minus messaging-channel
         # keys (one bot token serves one gateway). The profile's own lines win.
         try:
@@ -556,11 +556,20 @@ def refresh_installed_secret_scope(hermes_home: Path) -> bool:
     return True
 
 
-def _profiles_inherit_root_env() -> bool:
+def _profiles_inherit_root_env(root: Optional[Path] = None) -> bool:
     """Fork: named profiles layer the shared root ``.env`` under their own (one secret store for every
     profile), minus messaging-channel keys (``is_root_inherited_channel_key``). On by default because
-    the fork's profiles keep their API keys only in the root ``.env``; ``HERMES_PROFILES_INHERIT_ROOT_ENV=0``
-    restores upstream's per-profile isolation. Read from the process env only, so a profile's own
-    ``.env`` can never change it."""
-    value = (os.environ.get("HERMES_PROFILES_INHERIT_ROOT_ENV") or "").strip().lower()
-    return value not in {"0", "false", "no", "off"}
+    the fork's profiles keep their API keys only in the root ``.env``. ``profiles.inherit_root_env: false``
+    in the ROOT ``config.yaml`` restores upstream's per-profile isolation; read from the root file only,
+    so a profile's own config can never change it. A missing or unreadable file keeps the default."""
+    if root is None:
+        from hermes_constants import get_default_hermes_root
+        root = get_default_hermes_root()
+    try:
+        from hermes_cli.config_backend import read_config_doc_readonly
+
+        data = read_config_doc_readonly(Path(root) / "config.yaml") or {}
+        value = (data.get("profiles") or {}).get("inherit_root_env", True)
+    except Exception:  # missing file, bad YAML, non-mapping: keep the default
+        return True
+    return value is not False and str(value).strip().lower() not in {"0", "false", "no", "off"}

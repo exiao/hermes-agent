@@ -3538,7 +3538,6 @@ _upstream_send_progress_messages = TurnRunner.send_progress_messages
 async def _send_progress_messages_with_separate_fallback(self):
     """Preserve one-message-per-tool progress, including cancellation drains."""
     import queue as _queue
-    from types import SimpleNamespace
 
     ctx = self._ctx
     if ctx.progress_grouping != "separate":
@@ -3546,7 +3545,8 @@ async def _send_progress_messages_with_separate_fallback(self):
     adapter = self._runner._adapter_for_source(ctx.source) if ctx.progress_queue else None
     if not adapter:
         return
-    state = SimpleNamespace(adapter=adapter, progress_lines=[], progress_msg_id=None, can_edit=False)
+    # Upstream's state builder: can_edit is False for "separate", and the reset/flood fields exist.
+    state = self._progress_edit_state(adapter)
     pending = None
     last_send = 0.0
 

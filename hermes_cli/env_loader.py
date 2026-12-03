@@ -1200,7 +1200,7 @@ def load_hermes_dotenv(
     # Same rule as agent.secret_scope: only a named profile (``<root>/profiles/<name>``) inherits.
     from agent.secret_scope import _profiles_inherit_root_env
     root_env: Path | None = None
-    if not elsewhere and home_path.parent.name == "profiles" and _profiles_inherit_root_env():
+    if not elsewhere and home_path.parent.name == "profiles" and _profiles_inherit_root_env(home_path.parent.parent):
         try:
             from hermes_constants import get_default_hermes_root
             candidate = get_default_hermes_root(home_path) / ".env"

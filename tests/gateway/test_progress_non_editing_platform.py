@@ -134,6 +134,20 @@ def test_separate_grouping_sends_lines_on_non_editing_platform():
     assert any("web_search" in s for s in adapter.sent)
 
 
+def test_separate_grouping_survives_a_content_reset_marker():
+    """A streamed content bubble queues ``("__reset__",)``; in separate mode the reset must not
+    crash the sender (the state needs upstream's reset/flood fields), and later lines still send."""
+    adapter = _NoEditAdapter()
+    ctx, q = _ctx_with("separate", ["🔧 terminal", ("__reset__",), "🔍 web_search"])
+    runner = _runner_for(adapter, ctx)
+
+    asyncio.run(asyncio.wait_for(runner.send_progress_messages(), 10))
+
+    assert q.empty(), "queue must be drained"
+    assert any("terminal" in s for s in adapter.sent)
+    assert any("web_search" in s for s in adapter.sent)
+
+
 def test_separate_grouping_paces_editable_platform():
     adapter = _EditableAdapter()
     ctx, q = _ctx_with("separate", ["🔧 terminal", "🔍 web_search"])

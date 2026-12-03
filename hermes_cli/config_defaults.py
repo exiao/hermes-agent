@@ -2056,6 +2056,9 @@ DEFAULT_CONFIG = {
             "max_messages": 10,
         },
     },
+    # Fork: named profiles inherit the root .env (minus messaging-channel keys). Read from the
+    # root config.yaml only; false restores upstream's per-profile isolation.
+    "profiles": {"inherit_root_env": True},
     "gateway": {  # Gateway settings (messaging platforms: Telegram, Discord, Slack, ...).
         "unmanaged_idle_exit_seconds": 600,  # client-auto-started gateway only; 0 disables
         # Seconds a SIGTERM-interrupted agent unwinds before teardown (short: service stop budgets).

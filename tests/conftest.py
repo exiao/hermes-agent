@@ -33,6 +33,8 @@ from pathlib import Path
 
 import pytest
 
+from agent.secret_scope import _profiles_inherit_root_env as _REAL_PROFILES_INHERIT_ROOT_ENV
+
 # Ensure project root is importable
 PROJECT_ROOT = Path(__file__).parent.parent
 if str(PROJECT_ROOT) not in sys.path:
@@ -420,9 +422,10 @@ def _hermetic_environment(tmp_path, tmp_path_factory, monkeypatch):
     monkeypatch.setenv("HERMES_DISABLE_LAZY_INSTALLS", "1")
 
     # Fork: named profiles inherit the root .env by default (agent/secret_scope.py). Upstream's
-    # suite asserts strict per-profile isolation, so run it with the fork switch off; the fork's
-    # own tests in tests/agent/test_secret_scope.py turn it back on.
-    monkeypatch.setenv("HERMES_PROFILES_INHERIT_ROOT_ENV", "0")
+    # suite asserts strict per-profile isolation, so run it with inheritance off; the fork's own
+    # tests opt back in with the ``inherit_root_env`` fixture.
+    import agent.secret_scope as _secret_scope
+    monkeypatch.setattr(_secret_scope, "_profiles_inherit_root_env", lambda root=None: False)
 
     # 5. Reset plugin singleton so tests don't leak plugins from
     #    ~/.hermes/plugins/ (which, per step 3, is now empty — but the
@@ -1737,3 +1740,11 @@ def real_bash() -> str:
             if candidate.exists():
                 return str(candidate)
     return found or "bash"
+
+
+@pytest.fixture
+def inherit_root_env(monkeypatch):
+    """Fork: restore the real root-``.env`` inheritance switch (``profiles.inherit_root_env`` in the
+    root ``config.yaml``, default on) that the autouse isolation turns off for upstream's suite."""
+    import agent.secret_scope as _secret_scope
+    monkeypatch.setattr(_secret_scope, "_profiles_inherit_root_env", _REAL_PROFILES_INHERIT_ROOT_ENV)
