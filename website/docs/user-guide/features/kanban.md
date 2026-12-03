@@ -735,34 +735,6 @@ A goal-mode worker's **Worker log** (dashboard drawer, `hermes kanban log <id>`)
 `--goal` runs the continuation loop *inside that one card's worker session*. It shares the engine with the [`/goal` slash command](./goals), not the state: setting a `/goal` in a chat session never creates, claims, or moves a kanban card, and a goal-mode card's loop is invisible to any chat session's `/goal status`. If you want this conversation to keep iterating, use [`/goal`](./goals); if you want work on the board, create a card.
 :::
 
-#### Default goal-mode lanes
-
-Some lanes do work that routinely needs several judge-cycles with a checkpoint between them (a CI sweep, driving a PR to mergeable, a multi-file test fix) — they'd otherwise hit the per-run iteration cap, write a "resume from step N" summary, and block for a manual re-dispatch. Those lanes default to goal-mode at dispatch so the card auto-continues until the judge agrees (or the turn budget blocks it for review), without anyone passing `--goal`. Only lanes with **objective** done-criteria (tests pass, CI green, threads resolved) are defaulted — judgment-heavy lanes (designer, pm, content-creator) stay single-shot because the judge can't reliably grade them.
-
-```yaml
-kanban:
-  # Lanes (assignee profiles) that default to goal-mode. Omit to use the
-  # built-in default [dev, pr-babysitter, cpe-dev, cpe-research]; set an
-  # explicit list to override, or [] to disable all lane defaults.
-  goal_mode_lanes: [dev, pr-babysitter, cpe-dev, cpe-research]
-  # Goal-loop turn budget (safety ceiling) for a lane-defaulted card.
-  # Per-task --goal-max-turns always overrides this.
-  goal_mode_default_max_turns: 5
-```
-
-Precedence is explicit-wins: a card created with `--goal` / `goal_mode=True` (and optionally `--goal-max-turns`) keeps its own settings; a lane default only applies when the card didn't ask. Defaults resolve at **dispatch** time, so they cover cards created by any path (tool, CLI, dashboard, webhook, auto-decompose) with no row migration.
-
-#### Raising the per-run cap for non-goal lanes (`worker_max_iterations`)
-
-Goal-mode keeps the per-run iteration cap (default 90) and spans the work across judge-evaluated continuations. For a lane that genuinely fits in a single run of ~130–150 turns but shouldn't loop (no clean judge criteria), raise the cap directly instead of enabling goal-mode:
-
-```yaml
-kanban:
-  worker_max_iterations: 150   # injects HERMES_MAX_ITERATIONS into non-goal workers
-```
-
-This knob is **ignored for goal-mode dispatches** — those keep the 90 cap on purpose so each judge-cycle stays a manageable context window. It only affects workers dispatched in single-shot (non-goal) mode.
-
 ### How the orchestrator behaves
 
 A **well-behaved orchestrator does not do the work itself.** It decomposes the user's goal into tasks, links them, assigns each to one of the profiles you've set up, and steps back. The orchestrator guidance — anti-temptation rules, a Step-0 profile-discovery prompt (the dispatcher silently fails on unknown assignee names, so the orchestrator must ground every card in profiles that actually exist on your machine), and a decomposition playbook keyed on `kanban_create` / `kanban_link` / `kanban_comment` — is injected into the worker's system prompt automatically; there is nothing to install.
@@ -1020,7 +992,6 @@ hermes kanban log <id> [--tail BYTES]                  # worker log from ~/.herm
 hermes kanban notify-subscribe <id>                    # gateway bridge hook (used by /kanban in the gateway)
         --platform <name> --chat-id <id> [--thread-id <id>] [--user-id <id>]
         [--chat-type dm|group|channel|thread] [--delivery-mode notify|notify+wake|wake]
-        [--agent-owned-blockers] [--coordinator-profile <profile>]
 hermes kanban notify-list [<id>] [--json]
 hermes kanban notify-unsubscribe <id>
         --platform <name> --chat-id <id> [--thread-id <id>]
@@ -1074,7 +1045,7 @@ hermes kanban create "nightly backup audit" \
 
 ### Respawn guard
 
-The dispatcher refuses to re-spawn a ready or review task when its latest ended run recorded a quota/auth/429 error (`blocker_auth`; crashes and rate-limit requeues don't count, a card with no ended run, or whose latest run is a failed spawn, timeout or give-up with a NULL error, is judged on its last failure text, and completion, unblocking a blocked or scheduled card, a manual reclaim or `hermes kanban assign` to another profile clears it). For a ready task it also holds a successful run within the guard window (`recent_success`) and a recent task comment from the card's own worker lane that links to a GitHub PR (`active_pr`). The `active_pr` check exempts `pr-babysitter` tasks: their comments refer to the PR they are repairing, so they must remain resumable. The other guards still apply to babysitters. Two cooldowns hold a card without ever counting against it: `rate_limit_cooldown` after a quota-wall requeue and `infrastructure_cooldown` after the host refused to place the worker (no restart-safe systemd scope — see [Workers and systemd cgroups](#workers-and-systemd-cgroups)); both share the `HERMES_KANBAN_RATE_LIMIT_COOLDOWN_SECONDS` window (default 300 s). This prevents repeat worker storms on the same bug or task while a human catches up. See the `respawn_guarded` row in the [event reference](#event-reference).
+The dispatcher refuses to re-spawn a ready or review task when its latest ended run recorded a quota/auth/429 error (`blocker_auth`; crashes and rate-limit requeues don't count, a card with no ended run, or whose latest run is a failed spawn, timeout or give-up with a NULL error, is judged on its last failure text, and completion, unblocking a blocked or scheduled card, a manual reclaim or `hermes kanban assign` to another profile clears it). For a ready task it also holds a successful run within the guard window (`recent_success`) and a recent task comment that links to a GitHub PR (`active_pr`). Two cooldowns hold a card without ever counting against it: `rate_limit_cooldown` after a quota-wall requeue and `infrastructure_cooldown` after the host refused to place the worker (no restart-safe systemd scope — see [Workers and systemd cgroups](#workers-and-systemd-cgroups)); both share the `HERMES_KANBAN_RATE_LIMIT_COOLDOWN_SECONDS` window (default 300 s). This prevents repeat worker storms on the same bug or task while a human catches up. See the `respawn_guarded` row in the [event reference](#event-reference).
 
 To see why a ready card is not spawning, run `hermes kanban dispatch --dry-run` — the output lists `Guarded (<reason>): <task id>` per held card (and `respawn_guarded`, `rate_limited`, `skipped_locked`, `memory_pressure` with `--json`). The gateway's and the standalone daemon's "dispatcher stuck" warning also names what the last tick held back, e.g. `Last tick held back: active_pr=1`.
 
@@ -1354,25 +1325,13 @@ may store the thread's own id as `chat_id`, so it still needs `--parent-chat-id`
 
 ### Delivery modes
 
-`--delivery-mode` controls **how** the notifier reacts to a terminal event. Every subscription is in one of three modes (`notify+wake` is the default for new subscriptions):
+`--delivery-mode` controls **how** the notifier reacts to a terminal event. Every subscription is in one of three modes (`notify` is the default and the original behavior):
 
 | Mode | Passive message | Wakes the agent | Use it when |
 |------|-----------------|-----------------|-------------|
-| `notify` | yes | no | You just want a heads-up message in the chat. |
-| `notify+wake` | yes | yes | You also want the destination agent to take a real turn — read the board context and reply in its own voice (default for new subscriptions). |
+| `notify` | yes | no | You just want a heads-up message in the chat (default). |
+| `notify+wake` | yes | yes | You also want the destination agent to take a real turn — read the board context and reply in its own voice. Chat-originated auto-subscribes use this. |
 | `wake` | no | yes | You only want the agent to act on the event, with no separate ping. |
-
-To route routine repairs to an assistant first, subscribe with `--agent-owned-blockers`
-and `--coordinator-profile <profile>` in `notify+wake` or `wake` mode. Only blockers
-explicitly marked `owner="coordinator"` take this route; omitted or human ownership
-keeps the normal human alert. Cross-profile routing requires multiplexing and a
-coordinator profile included in the gateway's served profiles. Invalid or unserved
-targets keep the human alert.
-
-Coordinator blockers suppress the passive ping and retry until their wake succeeds.
-Completion and review events still wake the subscription's original profile, even
-when they arrive in the same polling batch. A failed coordinator wake does not replay
-completion notifications already delivered earlier in that batch.
 
 For `notify+wake`, delivery completes only once the wake is admitted to the adapter's turn queue as well as the passive ping being sent. Missing handlers, rejected routes, and full queues are retried on later notifier ticks without expiring the subscription. Sent pings are checkpointed separately in SQLite, so a rejected wake does not repeat an already checkpointed ping. `notify` remains passive and never starts a turn. Admission is not a guarantee of model execution or a successful reply; normal turn gates still apply. This is not exactly-once delivery: a process crash between a send and its checkpoint can repeat the ping, and the existing claim-before-delivery cursor is not a crash-recoverable queue.
 
@@ -1380,7 +1339,7 @@ A "wake" forges a synthetic inbound message to the destination gateway agent so 
 
 **Which events wake.** The ones that return a task outcome or require orchestration attention: `completed`, `blocked`, `gave_up`, `crashed`, `timed_out`, `review_requested` (a worker finished the implementation and handed off via `kanban_request_review`) and `block_loop_detected` (the task was routed to `triage` after repeated blocks). `status`, `archived` and `unblocked` are delivered but never wake — they are bookkeeping transitions, not attention signals. When a `completed` or `review_requested` event carries a summary, that handoff rides the wake turn, so the woken agent sees what the worker actually did.
 
-`--chat-type` (`dm` | `group` | `channel` | `thread`) records the originating chat's type so a woken turn resolves the operator's **real** session: `build_session_key` keys groups, channels, and threads differently from DMs, so an inaccurate `chat_type` would route the wake into a separate, context-less session. The `/kanban` auto-subscribe and slash-command paths capture this automatically — you only set it by hand when subscribing a chat from a script or cron. Omit it to leave an existing subscription unchanged; fresh route-less CLI subscriptions stay passive until routing data is supplied.
+`--chat-type` (`dm` | `group` | `channel` | `thread`) records the originating chat's type so a woken turn resolves the operator's **real** session: `build_session_key` keys groups, channels, and threads differently from DMs, so an inaccurate `chat_type` would route the wake into a separate, context-less session. The `/kanban` auto-subscribe and slash-command paths capture this automatically — you only set it by hand when subscribing a chat from a script or cron. Omit it to leave an existing subscription unchanged (new subscriptions default to `dm`).
 
 ### Multi-profile setups: delivery is profile-owned
 
@@ -1549,7 +1508,7 @@ Every transition appends a row to `task_events`. Each row carries an optional `r
 | `timed_out` | `{pid, elapsed_seconds, limit_seconds, sigkill}` | `max_runtime_seconds` exceeded; dispatcher SIGTERM'd (then SIGKILL'd after 5 s grace) and re-queued. |
 | `stale` | `{elapsed_seconds, last_heartbeat_at, heartbeat_age_seconds, timeout_seconds, pid, terminated}` | Task ran longer than `kanban.dispatch_stale_timeout_seconds` (default 4 h) AND no `kanban_heartbeat` arrived in the last hour. Dispatcher SIGTERM'd the host-local worker (if any), reset the task to `ready` for re-dispatch. Does NOT tick the failure counter (stale is dispatcher-side absence detection, not a worker fault). Workers running long operations should call `kanban_heartbeat` at least once an hour to avoid this. |
 | `reconciled` | `{reason, claim_lock, claim_expires, worker_pid}` | Orphaned-card reconciliation: the card was `running` with broken claim bookkeeping (`claim_lock` or `claim_expires` NULL — crash mid-claim, manual SQL, DB restore) and no live worker, so none of the TTL/crash/stale paths could ever recover it. The dispatcher requeued it to `ready` with an explanatory comment. Gated by `kanban.reconcile_orphans` in config.yaml (default `true`). |
-| `respawn_guarded` | `{reason}` | Dispatcher refused to re-spawn this ready or review task this tick. Reasons: `infrastructure_cooldown` (the host refused the last spawn — no restart-safe systemd scope — and the cooldown has not elapsed; never counted against the card), `rate_limit_cooldown` (the last run hit a quota wall; same cooldown, never counted), `blocker_auth` (the latest ended run — or, with none, the card's last failure — recorded a quota/auth/429 error that has not been cleared; crashes and rate-limit requeues don't count. It does not expire: it lifts when a newer run ends without such an error (a failed spawn, timeout or give-up with a NULL error still falls back to the last failure) or the stamp is cleared by completion, unblocking a blocked or scheduled card, a manual reclaim or reassignment to another profile), `recent_success` (ready lane only: a completed run happened in the last hour — wait for review before re-running), `active_pr` (ready lane only: a GitHub PR URL appears in a recent comment — a prior worker already opened a PR; `pr-babysitter` tasks are exempt from this reason). The task stays in its lane; the next tick gets another chance to spawn. A guarded tick is not a failure: `consecutive_failures` and the `gave_up` breaker only advance on real spawn or run failures. |
+| `respawn_guarded` | `{reason}` | Dispatcher refused to re-spawn this ready or review task this tick. Reasons: `infrastructure_cooldown` (the host refused the last spawn — no restart-safe systemd scope — and the cooldown has not elapsed; never counted against the card), `rate_limit_cooldown` (the last run hit a quota wall; same cooldown, never counted), `blocker_auth` (the latest ended run — or, with none, the card's last failure — recorded a quota/auth/429 error that has not been cleared; crashes and rate-limit requeues don't count. It does not expire: it lifts when a newer run ends without such an error (a failed spawn, timeout or give-up with a NULL error still falls back to the last failure) or the stamp is cleared by completion, unblocking a blocked or scheduled card, a manual reclaim or reassignment to another profile), `recent_success` (ready lane only: a completed run happened in the last hour — wait for review before re-running), `active_pr` (ready lane only: a GitHub PR URL appears in a recent comment — a prior worker already opened a PR). The task stays in its lane; the next tick gets another chance to spawn. A guarded tick is not a failure: `consecutive_failures` and the `gave_up` breaker only advance on real spawn or run failures. |
 | `spawn_failed` | `{error, failures}` | One spawn attempt failed (missing PATH, workspace unmountable, …). Counter increments; task returns to `ready` for retry. |
 | `skipped_nonspawnable` | `{assignee}` | Dispatcher refused to spawn because the assignee profile does not exist in this home (or is not in `kanban.dispatch_profiles`, or a plugin runs it elsewhere). Written once per card — repeated only when another event landed in between — so `show`/`tail` name the missing profile without a row per tick. The card stays in `ready`; reassign it or install the profile. |
 | `protocol_violation` | `{pid, claimer, exit_code, protocol_violation, worker_output?}` | Worker exited successfully while the task was still `running`, usually because it answered without a terminal board call (`kanban_complete`, `kanban_request_review` or `kanban_block`). Emitted on every violation (the payload's `protocol_violation: true` marker is copied into the run metadata and feeds the violation-only retry budget). Below the budget — up to `_PROTOCOL_VIOLATION_FAILURE_LIMIT` (default 3) *consecutive* violations, per-task `max_retries` overriding — the task simply returns to `ready` for another attempt; when the streak reaches the bound the dispatcher also emits `gave_up` and auto-blocks. `worker_output` carries the worker's own last printed text (usually its explanation of why it stopped), also folded into `last_failure_error` and shown to the retry worker as the prior-attempt error. |

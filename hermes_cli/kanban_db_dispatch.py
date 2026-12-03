@@ -8,14 +8,12 @@ late-bound via ``_kb`` (import-cycle breaking) so monkeypatching
 from __future__ import annotations
 
 import contextlib
-import logging
 import os
 import re
 import signal
 import sqlite3
 import subprocess
 import sys
-import tempfile
 import time
 from dataclasses import dataclass
 from dataclasses import field
@@ -1373,9 +1371,7 @@ def _record_task_failure(
     """
     if failure_limit is None:
         failure_limit = DEFAULT_FAILURE_LIMIT
-    error = str(error or "")
-    error_preview = error[:500]
-    error_detail = error[:_kb._EVENT_PAYLOAD_DETAIL_MAX]
+    error = error[:500]
     with _kb.write_txn(conn):
         row = conn.execute(
             "SELECT consecutive_failures, status, max_retries, current_run_id "
@@ -1405,13 +1401,13 @@ def _record_task_failure(
                     "claim_expires = NULL, worker_pid = NULL, worker_started_at = NULL, "
                     "consecutive_failures = ?, last_failure_error = ? "
                     "WHERE id = ? AND status = 'running'",
-                    (retry_status, failures, error_preview, task_id),
+                    (retry_status, failures, error, task_id),
                 )
             else:
                 conn.execute(
                     "UPDATE tasks SET consecutive_failures = ?, "
                     "last_failure_error = ? WHERE id = ?",
-                    (failures, error_preview, task_id),
+                    (failures, error, task_id),
                 )
             # Timeout/crash path's caller already emitted its own event.
             if end_run:
@@ -1419,9 +1415,9 @@ def _record_task_failure(
                 if infrastructure:
                     detail["infrastructure"] = True
                 run_id = _kb._end_run(
-                    conn, task_id, outcome=outcome, status=outcome, error=error_detail, metadata=detail,
+                    conn, task_id, outcome=outcome, status=outcome, error=error, metadata=detail,
                 )
-                _kb._append_event(conn, task_id, outcome, {"error": error_detail, **detail}, run_id=run_id)
+                _kb._append_event(conn, task_id, outcome, {"error": error, **detail}, run_id=run_id)
             return False
 
         # Spawn path (release_claim) is still running and also clears claim
@@ -1432,13 +1428,13 @@ def _record_task_failure(
                if release_claim else "")
             + "consecutive_failures = ?, last_failure_error = ? "
             "WHERE id = ? AND status IN ('running', 'ready', 'review')",
-            (failures, error_preview, task_id),
+            (failures, error, task_id),
         )
         payload = {
             "failures": failures,
             "effective_limit": effective_limit,
             "limit_source": limit_source,
-            "error": error_detail,
+            "error": error,
             "trigger_outcome": outcome,
             "retry_status": retry_status,
         }
@@ -1446,7 +1442,7 @@ def _record_task_failure(
         if end_run:
             # Only the spawn path has an open run to close.
             run_id = _kb._end_run(
-                conn, task_id, outcome="gave_up", status="gave_up", error=error_detail,
+                conn, task_id, outcome="gave_up", status="gave_up", error=error,
                 metadata={
                     "failures": failures,
                     "trigger_outcome": outcome,
@@ -1966,7 +1962,7 @@ def _dispatch_lane_task(
         if claimed.workspace_kind == "worktree":
             workspace, resolved_branch_name = _kbw._resolve_worktree_workspace(claimed, board=board)
         else:
-            workspace = _kbw.resolve_workspace(claimed, board=board, conn=conn)
+            workspace = _kbw.resolve_workspace(claimed, board=board)
     except Exception as exc:
         if _record_task_failure(
             conn, claimed.id, f"workspace: {exc}",
@@ -2516,80 +2512,6 @@ def _restart_safe_worker_argv(task: Task, command: list[str]) -> list[str]:
     ).argv
 
 
-def _resolve_worker_terminal_config(
-    hermes_home: Optional[str],
-    inherited_backend: Optional[str] = None,
-    inherited_mount_cwd: Optional[str] = None,
-) -> tuple[Optional[str], bool, Optional[str], bool]:
-    """Return the assignee profile's backend, mount, cwd and backend source."""
-    if not hermes_home:
-        return None, False, None, False
-    from terminal_backends.terminal_scope import TerminalPolicyUnavailable, build_profile_terminal_scope
-
-    try:
-        from hermes_constants import reset_hermes_home_override, set_hermes_home_override
-        from hermes_cli.config import read_raw_config
-        from agent.secret_scope import load_env_file
-
-        token = set_hermes_home_override(hermes_home)
-        try:
-            probe_env = {}
-            if inherited_backend:
-                probe_env["TERMINAL_ENV"] = inherited_backend
-            if inherited_mount_cwd is not None:
-                probe_env["TERMINAL_DOCKER_MOUNT_CWD_TO_WORKSPACE"] = inherited_mount_cwd
-            profile_env = load_env_file(Path(hermes_home) / ".env")
-            op_path = Path(hermes_home) / ".op.env"
-            if op_path.exists():
-                try:
-                    op_path.read_bytes()
-                except OSError as exc:
-                    raise TerminalPolicyUnavailable(f"cannot read {op_path}: {exc}") from exc
-            bootstrap_env = load_env_file(op_path)
-            bootstrap_terminal = {
-                key: value for key, value in bootstrap_env.items()
-                if key.startswith("TERMINAL_") and key not in profile_env
-            }
-            probe_env = build_profile_terminal_scope(
-                hermes_home, env_overlay={**bootstrap_terminal, **probe_env},
-            )
-            raw_terminal_cfg = read_raw_config().get("terminal")
-            profile_backend_explicit = (
-                isinstance(raw_terminal_cfg, dict) and "backend" in raw_terminal_cfg
-            ) or "TERMINAL_ENV" in profile_env or "TERMINAL_ENV" in bootstrap_env
-        finally:
-            reset_hermes_home_override(token)
-        backend = probe_env.get("TERMINAL_ENV", "local")
-        mount_cwd = probe_env.get("TERMINAL_DOCKER_MOUNT_CWD_TO_WORKSPACE", "false")
-        if isinstance(mount_cwd, str):
-            mount_cwd = mount_cwd.strip().lower() in {"true", "1", "yes"}
-        return (
-            str(backend).strip().lower() or "local",
-            bool(mount_cwd),
-            probe_env.get("TERMINAL_CWD") or None,
-            profile_backend_explicit,
-        )
-    except TerminalPolicyUnavailable:
-        raise
-    except Exception as exc:
-        logging.getLogger(__name__).warning(
-            "kanban worker: could not resolve terminal backend for HERMES_HOME=%r (%s); not pinning the host workspace",
-            hermes_home,
-            exc,
-        )
-        return None, False, None, False
-
-
-def _remote_worker_spawn_dir(board: Optional[str] = None) -> Path:
-    """Return a private host cwd that cannot leak dispatcher context to a remote worker."""
-    path = _kb.worker_logs_dir(board=board).parent / "remote-cwd"
-    try:
-        path.mkdir(parents=True, exist_ok=True)
-    except OSError:
-        return Path(tempfile.mkdtemp(prefix="hermes-kanban-remote-cwd-"))
-    return path
-
-
 def _default_spawn(task: Task, workspace: str, *, board: Optional[str] = None) -> Optional[int]:
     """Fire-and-forget worker client (``-m hermes_cli.kanban_worker_client``) for the claim.
 
@@ -2633,63 +2555,15 @@ def _default_spawn(task: Task, workspace: str, *, board: Optional[str] = None) -
             scrub_secrets=is_multiplex_active() or routed,
             inherit_profile_home=True,
         )
+    # For another profile, host plumbing only: a gateway the client cold-starts gets this env plus the
+    # assignee's secrets, which replace values but never remove one (kanban_worker_env).
+    if routed:
+        env = worker_client_env(env, profile_home)
     # The dispatcher is detached from every conversation; its worker must never
     # inherit routing mirrored by a previous gateway turn.
     from gateway.session_context import _VAR_MAP
     for key in _VAR_MAP:
         env.pop(key, None)
-
-    operator_terminal_env = {}
-    # Root terminal config is mirrored into the dispatcher's process env. Clear
-    # those derived values so the assignee profile can resolve its own backend.
-    try:
-        from hermes_cli.config import TERMINAL_CONFIG_ENV_MAP, read_raw_config
-
-        if isinstance(read_raw_config().get("terminal"), dict):
-            worker_pinned = {"TERMINAL_CWD", "TERMINAL_TIMEOUT"}
-            for env_var in TERMINAL_CONFIG_ENV_MAP.values():
-                if env_var not in worker_pinned:
-                    env.pop(env_var, None)
-        elif profile_home:
-            from hermes_constants import get_hermes_home
-            from utils import load_yaml_file_readonly
-
-            # A soft config read cannot prove that inherited policy is explicit.
-            # Present unreadable files keep the operator exception closed.
-            for home in (get_hermes_home(), Path(profile_home)):
-                config_path = home / "config.yaml"
-                if config_path.exists():
-                    load_yaml_file_readonly(config_path)
-                for filename in (".env", ".op.env"):
-                    env_path = home / filename
-                    if env_path.exists():
-                        env_path.read_bytes()
-            with _worker_profile_scope(profile_home):
-                target_terminal = read_raw_config().get("terminal")
-            if not isinstance(target_terminal, dict):
-                from hermes_constants import get_routing_process_hermes_home
-                from agent.secret_scope import load_env_file
-                from hermes_cli.env_loader import launch_dotenv_keys, source_supplied_names
-
-                profile_names = {
-                    key.upper() for home in (get_routing_process_hermes_home(), Path(profile_home))
-                    for filename in (".env", ".op.env")
-                    for key in load_env_file(home / filename)
-                } | {key.upper() for key in set(launch_dotenv_keys()) | set(source_supplied_names())}
-                terminal_names = set(TERMINAL_CONFIG_ENV_MAP.values())
-                operator_terminal_env = {
-                    key: value for key, value in env.items()
-                    if key in terminal_names and key.upper() not in profile_names
-                }
-    except Exception:
-        pass
-
-    # For another profile, host plumbing only: a gateway the client cold-starts gets this env plus the
-    # assignee's secrets, which replace values but never remove one (kanban_worker_env). Applied
-    # after the explicit operator TERMINAL_* capture above, which env.update() re-adds below; every
-    # other name the dispatcher carried is reduced to the allowlist.
-    if routed:
-        env = worker_client_env(env, profile_home)
 
     # Inject HERMES_HOME so the worker reads the profile-scoped config.yaml:
     # without it the child's get_hermes_home() falls back to the DEFAULT
@@ -2697,37 +2571,10 @@ def _default_spawn(task: Task, workspace: str, *, board: Optional[str] = None) -
     # hermes_constants is imported.
     if profile_home:
         env["HERMES_HOME"] = profile_home
-        # The launch profile's .env / TERMINAL_* residue is already gone for a routed home
-        # (worker_client_env strips it before the host allowlist). Only explicit operator settings survive: neither profile configured
-        # terminal policy, and these names did not come from either profile's secrets.
-        env.update(operator_terminal_env)
-    (
-        worker_terminal_backend,
-        docker_mount_cwd,
-        worker_profile_cwd,
-        worker_backend_explicit,
-    ) = _resolve_worker_terminal_config(
-        env.get("HERMES_HOME"),
-        env.get("TERMINAL_ENV"),
-        env.get("TERMINAL_DOCKER_MOUNT_CWD_TO_WORKSPACE"),
-    )
-    host_workspace_worker = worker_terminal_backend == "local" or (
-        worker_terminal_backend == "docker" and docker_mount_cwd
-    )
-    remote_worker = not host_workspace_worker
-    if remote_worker:
-        inherited_cwd = env.get("TERMINAL_CWD")
-        if worker_profile_cwd:
-            env["TERMINAL_CWD"] = worker_profile_cwd
-        elif worker_backend_explicit or not inherited_cwd or os.path.isdir(inherited_cwd):
-            env.pop("TERMINAL_CWD", None)
     if task.tenant:
         env["HERMES_TENANT"] = task.tenant
     env["HERMES_KANBAN_TASK"] = task.id
-    if not remote_worker:
-        env["HERMES_KANBAN_WORKSPACE"] = workspace
-    else:
-        env.pop("HERMES_KANBAN_WORKSPACE", None)
+    env["HERMES_KANBAN_WORKSPACE"] = workspace
     # Tag the session `kanban` so session-browsing surfaces filter it out by
     # source instead of rendering one sidebar row per attempt.
     env["HERMES_SESSION_SOURCE"] = "kanban"
@@ -2742,7 +2589,7 @@ def _default_spawn(task: Task, workspace: str, *, board: Optional[str] = None) -
     # home) and build_context_files_prompt (#34619 — workers loaded the dispatching gateway's AGENTS.md
     # instead of the task's). Setting it to the workspace fixes both: the workspace is where the task's work
     # actually happens.
-    if not remote_worker and workspace and os.path.isabs(workspace) and os.path.isdir(workspace):
+    if workspace and os.path.isabs(workspace) and os.path.isdir(workspace):
         env["TERMINAL_CWD"] = workspace
     if task.branch_name:
         env["HERMES_KANBAN_BRANCH"] = task.branch_name
@@ -2750,23 +2597,12 @@ def _default_spawn(task: Task, workspace: str, *, board: Optional[str] = None) -
         env["HERMES_KANBAN_RUN_ID"] = str(task.current_run_id)
     if task.claim_lock:
         env["HERMES_KANBAN_CLAIM_LOCK"] = task.claim_lock
-    # Goal-loop mode may be explicit on the task or inherited from a configured
-    # checkable lane. Non-goal lanes can instead raise their single-run cap.
-    kanban_cfg = _kb._load_kanban_cfg()
-    effective_goal_mode, effective_goal_max_turns = _kb._resolve_lane_goal_defaults(
-        task, kanban_cfg,
-    )
-    if effective_goal_mode:
+    # Goal-loop mode (Ralph-style /goal judge loop in cli.py quiet-mode path).
+    # Only set when enabled so non-goal tasks keep a clean env.
+    if task.goal_mode:
         env["HERMES_KANBAN_GOAL_MODE"] = "1"
-        if effective_goal_max_turns is not None:
-            env["HERMES_KANBAN_GOAL_MAX_TURNS"] = str(effective_goal_max_turns)
-        env.pop("HERMES_MAX_ITERATIONS", None)
-    else:
-        worker_max_iterations = _kb._resolve_worker_max_iterations(False, kanban_cfg)
-        if worker_max_iterations is not None:
-            env["HERMES_MAX_ITERATIONS"] = str(worker_max_iterations)
-        else:
-            env.pop("HERMES_MAX_ITERATIONS", None)
+        if task.goal_max_turns is not None:
+            env["HERMES_KANBAN_GOAL_MAX_TURNS"] = str(int(task.goal_max_turns))
     for var in ("TERMINAL_TIMEOUT", "TERMINAL_MAX_FOREGROUND_TIMEOUT"):
         override = _worker_terminal_timeout_env(task.max_runtime_seconds, env.get(var))
         if override is not None:
@@ -2778,10 +2614,6 @@ def _default_spawn(task: Task, workspace: str, *, board: Optional[str] = None) -
     # Board slug — defense-in-depth pin if a path is resolved without the
     # DB / workspaces env vars.
     env["HERMES_KANBAN_BOARD"] = _kb._normalize_board_slug(board) or _kb.get_current_board()
-    # The worker switches HERMES_HOME to its assignee profile.  Pin the
-    # dispatching profile's resolved safety threshold so it cannot silently
-    # read a different profile's fd_headroom setting after the switch.
-    env["HERMES_KANBAN_FD_HEADROOM"] = str(_kb._resolve_fd_headroom())
     # kanban_comment reads HERMES_PROFILE for its default author; `-p` alone
     # doesn't set the env var.
     env["HERMES_PROFILE"] = profile_arg
@@ -2804,16 +2636,10 @@ def _default_spawn(task: Task, workspace: str, *, board: Optional[str] = None) -
     from gateway.systemd_scope import systemd_user_bus_env
     env = systemd_user_bus_env(env)
     log_f = _open_worker_log(task, board)
-    if remote_worker:
-        spawn_cwd: Optional[str] = str(_remote_worker_spawn_dir(board))
-    elif os.path.isdir(workspace):
-        spawn_cwd = workspace
-    else:
-        spawn_cwd = None
     try:
         proc = subprocess.Popen(
             cmd,
-            cwd=spawn_cwd,
+            cwd=workspace if os.path.isdir(workspace) else None,
             stdin=subprocess.DEVNULL,
             stdout=log_f,
             stderr=subprocess.STDOUT,

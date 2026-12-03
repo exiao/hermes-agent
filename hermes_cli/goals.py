@@ -1588,12 +1588,8 @@ KANBAN_GOAL_CONTINUATION_TEMPLATE = (
     "is genuinely finished, call kanban_complete with a summary. If it is a "
     "code change that needs same-card review before counting as done, call "
     "kanban_request_review with a summary instead. If you are blocked and "
-    "need human input, call kanban_block with a reason. If a PR is CLEAN or "
-    "BLOCKED with green CI and no unresolved review threads, and "
-    "reviewDecision is REVIEW_REQUIRED, first rule out other merge blockers; "
-    "only if approval is the remaining gate you cannot obtain, call "
-    "kanban_block(kind=\"needs_input\", reason=...) instead of consuming "
-    "another continuation. Do not stop without calling one of them."
+    "need human input, call kanban_block with a reason. Do not stop without "
+    "calling one of them."
 )
 
 # Judge says done but the worker never made a terminal board call
@@ -1602,14 +1598,9 @@ KANBAN_GOAL_FINALIZE_TEMPLATE = (
     "[The work looks complete, but the task is still open]\n"
     "Reason: {reason}\n\n"
     "If the task is genuinely done, call kanban_complete now with a short "
-    "summary of what you did. If it is a code change awaiting same-card "
-    "review, call kanban_request_review with that summary instead. If "
-    "something still blocks completion, call kanban_block with the reason "
-    "instead. If this is a PR that is CLEAN or BLOCKED with green CI and no "
-    "unresolved review threads, and reviewDecision is REVIEW_REQUIRED, first "
-    "rule out other merge blockers; only if approval is the remaining gate "
-    "you cannot obtain, call kanban_block(kind=\"needs_input\", reason=...) "
-    "instead."
+    "summary of what you did. If it is a code change awaiting same-card review, "
+    "call kanban_request_review with that summary instead. If something still "
+    "blocks completion, call kanban_block with the reason instead."
 )
 
 

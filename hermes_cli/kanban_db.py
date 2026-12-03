@@ -110,9 +110,6 @@ VALID_INITIAL_STATUSES = {"running", "blocked"}
 
 # Typed block reasons (routing in ``_route_block``); ``None`` = legacy un-typed.
 VALID_BLOCK_KINDS = {"dependency", "needs_input", "capability", "transient"}
-# An omitted owner remains unknown so an opted-in subscription can ask the
-# coordinator to assess it; legacy subscriptions still use the passive alert.
-VALID_BLOCK_OWNERS = {"coordinator", "human"}
 
 # Same-reason block -> unblock -> re-block cycles before routing to ``triage``.
 # Counts unblock recurrences, NOT dispatcher failures (``DEFAULT_FAILURE_LIMIT``).
@@ -138,156 +135,6 @@ def normalize_reasoning_effort(effort: Optional[str]) -> Optional[str]:
 KNOWN_TOOLSET_NAMES = frozenset(name.casefold() for name in get_toolset_names())
 _IS_WINDOWS = sys.platform == "win32"
 KANBAN_ATTACHMENT_MAX_BYTES = 25 * 1024 * 1024  # one cap for dashboard, tools and CLI
-DEFAULT_FD_HEADROOM = 64
-# Terminal-event handoff payloads must stay larger than the notifier's 3,500-char
-# visible cap so truncation is advertised there instead of happening silently at
-# the producer.  The durable run row retains the same bounded detail.
-_EVENT_PAYLOAD_DETAIL_MAX = 4000
-DEFAULT_GOAL_MODE_LANES = ("dev", "pr-babysitter", "cpe-dev", "cpe-research")
-DEFAULT_GOAL_MODE_MAX_TURNS = 5
-
-
-def _load_kanban_cfg() -> dict:
-    try:
-        from hermes_cli.config import load_config
-
-        cfg = load_config().get("kanban") or {}
-        return cfg if isinstance(cfg, dict) else {}
-    except Exception:
-        return {}
-
-
-def _positive_config_int(value: Any, default: int) -> int:
-    try:
-        parsed = int(value)
-    except (TypeError, ValueError):
-        return default
-    return parsed if parsed > 0 else default
-
-
-def _resolve_lane_goal_defaults(
-    task: Task, kanban_cfg: Optional[dict] = None,
-) -> tuple[bool, Optional[int]]:
-    """Resolve task-explicit or lane-default goal mode for one worker spawn."""
-    cfg = _load_kanban_cfg() if kanban_cfg is None else (kanban_cfg or {})
-    configured_lanes = cfg.get("goal_mode_lanes")
-    lanes = (
-        {str(item).strip().lower() for item in configured_lanes if str(item).strip()}
-        if isinstance(configured_lanes, (list, tuple))
-        else {item.lower() for item in DEFAULT_GOAL_MODE_LANES}
-    )
-    enabled = bool(task.goal_mode) or str(task.assignee or "").strip().lower() in lanes
-    if not enabled:
-        return False, None
-    raw_turns = (
-        task.goal_max_turns
-        if task.goal_max_turns is not None
-        else cfg.get("goal_mode_default_max_turns")
-    )
-    return True, _positive_config_int(raw_turns, DEFAULT_GOAL_MODE_MAX_TURNS)
-
-
-def _resolve_worker_max_iterations(
-    goal_mode: bool, kanban_cfg: Optional[dict] = None,
-) -> Optional[int]:
-    """Configured per-run cap for non-goal workers; absent/invalid leaves the default."""
-    if goal_mode:
-        return None
-    cfg = _load_kanban_cfg() if kanban_cfg is None else (kanban_cfg or {})
-    raw = cfg.get("worker_max_iterations")
-    if raw is None:
-        return None
-    try:
-        value = int(raw)
-    except (TypeError, ValueError):
-        return None
-    return value if value > 0 else None
-
-
-class KanbanFDPressureError(RuntimeError):
-    """The board cannot be opened safely near a file-descriptor ceiling."""
-
-
-def _resolve_fd_headroom() -> int:
-    raw = os.environ.get("HERMES_KANBAN_FD_HEADROOM", "").strip()
-    if raw:
-        try:
-            return int(raw)
-        except ValueError:
-            pass
-    try:
-        from hermes_cli.config import load_config_readonly
-        raw = (load_config_readonly().get("kanban") or {}).get("fd_headroom")
-        if raw is not None:
-            return int(raw)
-    except (TypeError, ValueError, KeyError, AttributeError, ImportError):
-        pass
-    return DEFAULT_FD_HEADROOM
-
-
-def _count_open_fds() -> Optional[int]:
-    for fd_dir in (f"/proc/{os.getpid()}/fd", "/dev/fd"):
-        try:
-            return len(os.listdir(fd_dir))
-        except FileNotFoundError:
-            continue
-        except OSError as exc:
-            return 1 << 30 if exc.errno in (23, 24) else None
-    return None
-
-
-def _proc_fd_headroom() -> Optional[int]:
-    try:
-        import resource
-        soft, _ = resource.getrlimit(resource.RLIMIT_NOFILE)
-        opened = _count_open_fds()
-        if soft in (resource.RLIM_INFINITY, -1, 0) or opened is None:
-            return None
-        return int(soft) - opened
-    except (ImportError, ValueError, OSError):
-        return None
-
-
-def _system_fd_headroom() -> Optional[int]:
-    if sys.platform == "darwin":
-        try:
-            import ctypes
-            import ctypes.util
-            libc = ctypes.CDLL(ctypes.util.find_library("c") or "libc.dylib", use_errno=True)
-            libc.sysctlbyname.restype = ctypes.c_int
-            libc.sysctlbyname.argtypes = [
-                ctypes.c_char_p, ctypes.c_void_p, ctypes.POINTER(ctypes.c_size_t),
-                ctypes.c_void_p, ctypes.c_size_t]
-            def _sysctl(name: str) -> Optional[int]:
-                value, size = ctypes.c_int(0), ctypes.c_size_t(ctypes.sizeof(ctypes.c_int))
-                return int(value.value) if libc.sysctlbyname(
-                    name.encode(), ctypes.byref(value), ctypes.byref(size), None, 0) == 0 else None
-            maximum, used = _sysctl("kern.maxfiles"), _sysctl("kern.num_files")
-            return maximum - used if maximum and used is not None else None
-        except Exception:
-            return None
-    if sys.platform.startswith("linux"):
-        try:
-            allocated, _unused, maximum = Path("/proc/sys/fs/file-nr").read_text(encoding="utf-8").split()
-            return int(maximum) - int(allocated) if int(maximum) > 0 else None
-        except Exception:
-            return None
-    return None
-
-
-def _assert_fd_headroom() -> None:
-    required = _resolve_fd_headroom()
-    if required <= 0:
-        return
-    candidates = [(value, scope) for value, scope in (
-        (_proc_fd_headroom(), "per-process"), (_system_fd_headroom(), "system-wide"))
-        if value is not None]
-    if candidates:
-        tightest, scope = min(candidates, key=lambda item: item[0])
-        if tightest < required:
-            raise KanbanFDPressureError(
-                f"refusing kanban connect: {scope} FD headroom {tightest} < {required} required; "
-                "opening the WAL/SHM board now risks index-desync corruption. Skipping this tick.")
 
 
 def _assert_not_delegated_child_mutation(path: str | Path | None = None) -> None:
@@ -939,8 +786,6 @@ CREATE TABLE IF NOT EXISTS tasks (
     created_at           INTEGER NOT NULL,
     started_at           INTEGER,
     completed_at         INTEGER,
-    -- Latest archive event; keep completion time stable across re-archive.
-    archived_at          INTEGER,
     workspace_kind       TEXT NOT NULL DEFAULT 'scratch',
     workspace_path       TEXT,
     branch_name          TEXT,
@@ -1184,179 +1029,6 @@ def _canonical_assignee(assignee: Optional[str]) -> Optional[str]:
     return normalize_profile_name(assignee)
 
 
-_UNASSIGNED_SENTINELS = frozenset({"none", "-", "null"})
-_PLACEHOLDER_TITLES = frozenset({"untitled", "task", "new task", "todo", "tbd"})
-_WORKSPACE_SCHEME_RE = re.compile(r"^(scratch|worktree|dir):(?P<path>.*)$", re.DOTALL)
-
-
-def validate_assignee(assignee: Optional[str]) -> Optional[str]:
-    """Return an actionable error when a named assignee has no profile lane."""
-    if assignee is None:
-        return None
-    text = str(assignee).strip()
-    if not text or text.casefold() in _UNASSIGNED_SENTINELS:
-        return None
-    try:
-        canonical = _canonical_assignee(text)
-    except Exception:
-        canonical = text
-    known = set(list_profiles_on_disk())
-    if canonical in known:
-        return None
-    valid = ", ".join(sorted(known)) if known else "(none found on disk)"
-    return (
-        f"assignee {assignee!r} is not a known profile — the dispatcher only "
-        f"spawns profiles under ~/.hermes/profiles/. Valid profiles: {valid}. "
-        "(Use 'none' to create an unassigned card.)")
-
-
-def _strip_workspace_scheme(
-    workspace_kind: Optional[str], workspace_path: Optional[str]
-) -> tuple[Optional[str], Optional[str]]:
-    if not isinstance(workspace_path, str):
-        return workspace_kind, workspace_path
-    match = _WORKSPACE_SCHEME_RE.match(workspace_path.strip())
-    if not match:
-        return workspace_kind, workspace_path
-    if not workspace_kind or workspace_kind == "scratch":
-        workspace_kind = match.group(1)
-    return workspace_kind, match.group("path").strip() or None
-
-
-def _worktree_path_resolvable(workspace_path: str) -> bool:
-    """Accept repo roots, linked-worktree roots, and pending targets under a repo."""
-    try:
-        from hermes_cli.kanban_db_workspace import (
-            _git_toplevel, _is_linked_worktree_checkout, _repo_root_for_worktree_target)
-        requested = Path(workspace_path).expanduser()
-        if not requested.is_absolute():
-            return False
-        if requested.exists():
-            if _is_linked_worktree_checkout(requested):
-                return True
-            root = _git_toplevel(requested)
-            return root is not None and requested.resolve(strict=False) == root
-        return _repo_root_for_worktree_target(requested.parent) is not None
-    except Exception:
-        return False
-
-
-def _default_assignee() -> Optional[str]:
-    try:
-        from hermes_cli.config import load_config
-        value = (load_config().get("kanban") or {}).get("default_assignee")
-        return str(value or "").strip() or None
-    except Exception:
-        return None
-
-
-def _default_max_runtime_seconds() -> Optional[int]:
-    try:
-        from hermes_cli.config import load_config_readonly
-        raw = (load_config_readonly().get("kanban") or {}).get("default_max_runtime_seconds")
-        value = int(raw) if raw not in (None, "") else 0
-        return value if value > 0 else None
-    except Exception:
-        return None
-
-
-def _is_spec_less(title: str, body: Optional[str], assignee: Optional[str]) -> bool:
-    if (body or "").strip():
-        return False
-    normalized = (title or "").strip().casefold()
-    who = (assignee or "").strip().casefold()
-    return (not normalized or normalized in _PLACEHOLDER_TITLES
-            or bool(who and normalized in {who, f"{who} task"}))
-
-
-def _slug_from_git_remote(workspace_path: Optional[str]) -> Optional[str]:
-    """Resolve an existing or pending worktree's GitHub ``owner/repo`` slug."""
-    if not workspace_path:
-        return None
-    from hermes_cli.kanban_db_workspace import _repo_root_for_worktree_target
-    repo_root = _repo_root_for_worktree_target(Path(workspace_path).expanduser())
-    if repo_root is None:
-        return None
-    try:
-        remote = subprocess.run(
-            ["git", "-C", str(repo_root), "remote", "get-url", "origin"],
-            capture_output=True, text=True, encoding="utf-8", errors="replace",
-            timeout=10, check=False,
-        )
-    except (subprocess.SubprocessError, OSError):
-        return None
-    if remote.returncode != 0:
-        return None
-    match = re.search(
-        r"(?:https?://(?:[^/@]+@)?|ssh://(?:[^/@]+@)?|git@)"
-        r"github\.com[:/]([^/:]+/[^/]+?)(?:\.git)?/?$",
-        remote.stdout.strip(),
-    )
-    return match.group(1) if match else None
-
-
-def _canonical_babysit_key(slug: str, pr: int) -> str:
-    return f"babysit:{slug.lower()}#{pr}"
-
-
-def _derive_babysit_idempotency_key(
-    title: Optional[str], body: Optional[str], workspace_path: Optional[str]
-) -> Optional[str]:
-    """Return a canonical key using explicit PR signals before workspace fallbacks.
-
-    Precedence: title URL, title ``owner/repo#n``, title ``PR #n`` + workspace,
-    body URL, body ``PR #n`` + workspace, body ``owner/repo#n``, then title bare
-    ``#n`` + workspace. The bare number is last because it may be an issue ref.
-    """
-    title, body = title or "", body or ""
-    url_re = r"(?:^|[/@\s])github\.com/([^/\s]+/[^/\s]+?)(?:\.git)?/pull/(\d+)"
-    ref_re = r"(?<![\w./-])([A-Za-z0-9._-]+/[A-Za-z0-9._-]+)#(\d+)"
-    title_url = re.search(url_re, title)
-    title_ref = re.search(ref_re, title)
-    body_url = re.search(url_re, body)
-    body_ref = re.search(ref_re, body)
-    title_pr = re.search(r"\bPR\s*#?(\d+)", title, re.IGNORECASE)
-    body_pr = re.search(r"\bPR\s*#?(\d+)", body, re.IGNORECASE)
-    title_bare = re.search(r"#(\d+)", title)
-
-    if title_url:
-        return _canonical_babysit_key(title_url.group(1), int(title_url.group(2)))
-    if title_ref:
-        return _canonical_babysit_key(title_ref.group(1), int(title_ref.group(2)))
-
-    workspace_slug: Optional[str] = None
-    workspace_resolved = False
-    def workspace() -> Optional[str]:
-        nonlocal workspace_slug, workspace_resolved
-        if not workspace_resolved:
-            workspace_slug = _slug_from_git_remote(workspace_path)
-            workspace_resolved = True
-        return workspace_slug
-
-    if title_pr and workspace():
-        return _canonical_babysit_key(workspace_slug, int(title_pr.group(1)))
-    if body_url:
-        return _canonical_babysit_key(body_url.group(1), int(body_url.group(2)))
-    if body_pr and workspace():
-        return _canonical_babysit_key(workspace_slug, int(body_pr.group(1)))
-    if body_ref:
-        return _canonical_babysit_key(body_ref.group(1), int(body_ref.group(2)))
-    if title_bare and workspace():
-        return _canonical_babysit_key(workspace_slug, int(title_bare.group(1)))
-    return None
-
-
-def _canonicalize_babysit_key(key: Optional[str]) -> Optional[str]:
-    """Canonicalize an explicit babysit key; preserve other key formats."""
-    if not key:
-        return key
-    match = re.fullmatch(r"babysit:([^/]+/[^#]+)#(\d+)", key)
-    return (
-        _canonical_babysit_key(match.group(1), int(match.group(2)))
-        if match else key
-    )
-
-
 def _resolve_project_link(
     conn: sqlite3.Connection, project_id: Optional[str], project_source_task_id: Optional[str],
     workspace_kind: str, workspace_path: Optional[str],
@@ -1398,8 +1070,6 @@ def _resolve_project_link(
         # Concrete path is deferred to the insert loop: a fresh
         # ``<repo>/.worktrees/<task-id>`` keyed on the new task id.
         project_repo = str(project_obj.primary_path)
-        if not _worktree_path_resolvable(project_repo):
-            raise ValueError(f"project primary path {project_repo!r} is not inside a git repo")
     return project_obj.id, project_obj, project_repo, workspace_kind
 
 
@@ -1484,17 +1154,6 @@ def create_task(
         raise ValueError("title is required")
     if initial_status not in VALID_INITIAL_STATUSES:
         raise ValueError(f"initial_status must be one of {sorted(VALID_INITIAL_STATUSES)}")
-    if _is_spec_less(title, body, assignee or _default_assignee()):
-        # Fork: a spec-less placeholder parks in triage, even when created blocked: ``blocked`` is
-        # not a terminal park (unblock promotes a parent-free task to ready and spawns it).
-        triage = True
-        if initial_status == "blocked":
-            initial_status = "running"
-    # Fork: strip a ``dir:``/``worktree:`` scheme prefix (the kind it names wins unless an explicit
-    # non-default kind was passed); a blank path means "none" so the board default can resolve.
-    workspace_kind, workspace_path = _strip_workspace_scheme(workspace_kind, workspace_path)
-    if isinstance(workspace_path, str) and not workspace_path.strip():
-        workspace_path = None
     # A project-scoped board anchors every new task to its project's repo
     # (deterministic worktree + branch) without each surface repeating it.
     # An explicit ``scratch`` (or ``project_id=""``) is a request for no project:
@@ -1522,55 +1181,25 @@ def create_task(
     parents = tuple(p for p in parents if p)
     skills_list = _normalize_task_skills(skills)
 
-    now = int(time.time())
-
-    # Only persistent kinds inherit the board ``default_workdir``: a scratch
-    # task inheriting it would point cleanup at the user's source tree.
-    board_default_anchor = False
-    if workspace_path is None and project_repo is None and workspace_kind in {"dir", "worktree"}:
-        board_default = _board_meta_for(board).get("default_workdir")
-        if board_default:
-            workspace_path = str(board_default)
-            board_default_anchor = workspace_kind == "worktree"
-
-    if board_default_anchor:
-        from hermes_cli.kanban_db_workspace import _repo_root_for_worktree_target
-        repo_root = _repo_root_for_worktree_target(Path(workspace_path))
-        if repo_root is not None:
-            workspace_path = str(repo_root)
-
-    # Persistent workspaces must be resolvable now; otherwise the card is an
-    # unspawnable row that repeatedly trips the dispatcher failure budget.
-    if project_repo is None and workspace_kind in {"dir", "worktree"}:
-        if not workspace_path:
-            raise ValueError(
-                f"workspace_kind={workspace_kind!r} requires a workspace_path that resolves")
-        candidate = Path(workspace_path).expanduser()
-        if not candidate.is_absolute():
-            raise ValueError(f"workspace_path must be absolute, got {workspace_path!r}")
-        if workspace_kind == "worktree" and not _worktree_path_resolvable(str(candidate)):
-            raise ValueError(
-                f"workspace_kind='worktree' path {workspace_path!r} is not inside a git repo "
-                "and does not point at a git repo root")
-
-    if idempotency_key is not None and not str(idempotency_key).strip():
-        idempotency_key = None
-    effective_assignee = _canonical_assignee(assignee or _default_assignee())
-    if idempotency_key is None and effective_assignee == "pr-babysitter":
-        idempotency_key = _derive_babysit_idempotency_key(
-            title, body, workspace_path or project_repo)
-    idempotency_key = _canonicalize_babysit_key(idempotency_key)
+    # Idempotency check BEFORE the write txn (no lock held); a concurrent-create
+    # race may insert twice, the next lookup stabilises on the newest.
     if idempotency_key:
         row = conn.execute(
-            "SELECT id FROM tasks WHERE idempotency_key = ? AND status != 'archived' "
+            "SELECT id FROM tasks WHERE idempotency_key = ? "
+            "AND status != 'archived' "
             "ORDER BY created_at DESC LIMIT 1", (idempotency_key,),
         ).fetchone()
         if row:
             return row["id"]
 
-    effective_max_runtime = (
-        max_runtime_seconds if max_runtime_seconds is not None
-        else _default_max_runtime_seconds())
+    now = int(time.time())
+
+    # Only persistent kinds inherit the board ``default_workdir``: a scratch
+    # task inheriting it would point cleanup at the user's source tree.
+    if workspace_path is None and project_repo is None and workspace_kind in {"dir", "worktree"}:
+        board_default = _board_meta_for(board).get("default_workdir")
+        if board_default:
+            workspace_path = str(board_default)
 
     # Retry once on the extremely unlikely id collision.
     for attempt in range(2):
@@ -1604,7 +1233,7 @@ def create_task(
                         task_id, title.strip(), body, assignee, task_status, priority,
                         created_by, now, workspace_kind, workspace_path,
                         branch_name, project_id, tenant, idempotency_key,
-                        _opt_int(effective_max_runtime),
+                        _opt_int(max_runtime_seconds),
                         json.dumps(skills_list) if skills_list is not None else None,
                         _opt_int(max_retries), model_override, provider_override, reasoning_effort,
                         1 if goal_mode else 0, _opt_int(goal_max_turns), session_id, completion_contract,
@@ -1673,12 +1302,11 @@ def _project_branch_name(project_obj: Any, task_id: str, title: Optional[str]) -
         return None
 
 
-def _link(conn: sqlite3.Connection, parent_id: str, child_id: str) -> bool:
-    cur = conn.execute(
+def _link(conn: sqlite3.Connection, parent_id: str, child_id: str) -> None:
+    conn.execute(
         "INSERT OR IGNORE INTO task_links (parent_id, child_id) VALUES (?, ?)",
         (parent_id, child_id),
     )
-    return cur.rowcount == 1
 
 
 def _missing_task_ids(conn: sqlite3.Connection, ids: Iterable[str]) -> list[str]:
@@ -1752,9 +1380,7 @@ VALID_SORT_ORDERS: dict[str, str] = {
 
 def list_tasks(
     conn: sqlite3.Connection, *, assignee: Optional[str] = None, status: Optional[str] = None,
-    tenant: Optional[str] = None, session_id: Optional[str] = None,
-    idempotency_key: Optional[str] = None, include_archived: bool = False,
-    exclude_statuses: Iterable[str] = (),
+    tenant: Optional[str] = None, session_id: Optional[str] = None, include_archived: bool = False,
     limit: Optional[int] = None, order_by: Optional[str] = None,
     workflow_template_id: Optional[str] = None, current_step_key: Optional[str] = None,
 ) -> list[Task]:
@@ -1764,8 +1390,7 @@ def list_tasks(
     params: list[Any] = []
     for col, val in (
         ("assignee", _canonical_assignee(assignee)), ("status", status), ("tenant", tenant),
-        ("session_id", session_id), ("idempotency_key", idempotency_key),
-        ("workflow_template_id", workflow_template_id),
+        ("session_id", session_id), ("workflow_template_id", workflow_template_id),
         ("current_step_key", current_step_key),
     ):
         if val is not None:
@@ -1773,13 +1398,6 @@ def list_tasks(
             params.append(val)
     if not include_archived and status != "archived":
         query += " AND status != 'archived'"
-    excluded = tuple(dict.fromkeys(str(s) for s in exclude_statuses if s))
-    unknown = set(excluded) - VALID_STATUSES
-    if unknown:
-        raise ValueError(f"exclude_statuses contains unknown status: {sorted(unknown)}")
-    if excluded:
-        query += " AND status NOT IN (" + ",".join("?" for _ in excluded) + ")"
-        params.extend(excluded)
     if order_by is not None:
         order_by = order_by.strip().lower()
         if order_by not in VALID_SORT_ORDERS:
@@ -1905,9 +1523,7 @@ def link_tasks(
             raise ValueError(f"cannot link {parent_id} -> {child_id}: child is already running")
         if _would_cycle(conn, parent_id, child_id):
             raise ValueError(f"linking {parent_id} -> {child_id} would create a cycle")
-        # Fork: only a NEW edge is graph repair; ``_dependency_wait_should_park`` keys on the
-        # ``linked`` event, so an idempotent re-link must not emit one.
-        linked = _link(conn, parent_id, child_id)
+        _link(conn, parent_id, child_id)
         # If child was ready but parent is not yet terminal, demote child to todo
         # (archived counts as terminal, matching _parents_satisfied/recompute_ready).
         if _task_status(conn, parent_id) not in ("done", "archived"):
@@ -1923,14 +1539,13 @@ def link_tasks(
                     "dependency_wait",
                     {"reason": "parent_not_done", "demoted": True, "parent": parent_id},
                 )
-        if linked:
-            _append_event(
-                conn,
-                child_id,
-                "linked",
-                {"parent": parent_id, "child": child_id},
-            )
-            _inherit_notify_subs(conn, child_id, (parent_id,))
+        _append_event(
+            conn,
+            child_id,
+            "linked",
+            {"parent": parent_id, "child": child_id},
+        )
+        _inherit_notify_subs(conn, child_id, (parent_id,))
     return gated
 
 
@@ -2332,9 +1947,8 @@ def _has_sticky_block(conn: sqlite3.Connection, task_id: str) -> bool:
     releases it; a task with no such event at all (direct DB edit) auto-recovers.
     """
     row = conn.execute(
-        "SELECT kind, payload FROM task_events "
-        "WHERE task_id = ? AND kind IN "
-        "('blocked', 'unblocked', 'created', 'promoted_manual', 'status') "
+        "SELECT kind FROM task_events "
+        "WHERE task_id = ? AND kind IN ('blocked', 'unblocked') "
         "ORDER BY id DESC LIMIT 1", (task_id,),
     ).fetchone()
     if row and row["kind"] == "blocked":
@@ -2346,113 +1960,6 @@ def _has_sticky_block(conn: sqlite3.Connection, task_id: str) -> bool:
         "ORDER BY id DESC LIMIT 1", (task_id, task_id),
     ).fetchone()
     return bool(trip) and bool(_json_dict(trip["payload"]).get("sticky"))
-
-
-def _dependency_wait_should_park(conn: sqlite3.Connection, task_id: str) -> bool:
-    """Keep a dependency-wait parked until the graph shows real progress."""
-    wait = conn.execute(
-        "SELECT id, payload FROM task_events WHERE task_id = ? "
-        "AND kind = 'dependency_wait' ORDER BY id DESC LIMIT 1",
-        (task_id,),
-    ).fetchone()
-    if wait is None:
-        return False
-    wait_payload = _json_dict(wait["payload"])
-    if (wait_payload.get("kind") != "dependency"
-            and wait_payload.get("reason") in {"parent_not_done", "parent_reopened"}):
-        # A structural wait (create/link/claim parked the card behind a parent that was
-        # still open) cannot be the no-parent / already-terminal loop this guard stops:
-        # recompute_ready's own all-parents-terminal check is the whole gate.
-        return False
-    wait_id = wait["id"]
-
-    # Explicit unblock, task completion, or a terminal direct-status move
-    # starts a new task lifecycle; later promotions do not.
-    for event in conn.execute(
-        "SELECT kind, payload FROM task_events WHERE task_id = ? AND id > ? "
-        "AND kind IN ('unblocked', 'completed', 'archived', 'status')",
-        (task_id, wait_id),
-    ).fetchall():
-        if event["kind"] != "status":
-            return False
-        if _json_dict(event["payload"]).get("status") in {"done", "archived"}:
-            return False
-
-    parents = [
-        row["parent_id"]
-        for row in conn.execute(
-            "SELECT parent_id FROM task_links WHERE child_id = ?", (task_id,)
-        ).fetchall()
-    ]
-    placeholders = ",".join("?" * len(parents))
-    if not parents:
-        # A post-wait unlink/delete is deliberate graph repair; no edge at all
-        # without that event is the loop this guard is meant to stop.
-        return not conn.execute(
-            "SELECT 1 FROM task_events WHERE task_id = ? AND id > ? "
-            "AND kind = 'unlinked' LIMIT 1",
-            (task_id, wait_id),
-        ).fetchone()
-
-    # Replay parent terminal/non-terminal transitions. A terminal event alone
-    # is insufficient when the parent was already terminal at wait time.
-    terminal: dict[str, bool] = {}
-    for event in conn.execute(
-        f"SELECT id, task_id, kind, payload FROM task_events "
-        f"WHERE task_id IN ({placeholders}) "
-        "AND kind IN ('completed', 'archived', 'status') ORDER BY id",
-        tuple(parents),
-    ).fetchall():
-        # complete_task only emits this after a non-terminal -> done transition,
-        # even when a legacy caller reopened the row without a status event.
-        if event["kind"] == "completed" and event["id"] > wait_id:
-            return False
-        if event["kind"] in {"completed", "archived"}:
-            is_terminal = True
-        else:
-            status = _json_dict(event["payload"]).get("status")
-            if status is None:
-                continue
-            is_terminal = status in {"done", "archived"}
-        was_terminal = terminal.get(event["task_id"], False)
-        terminal[event["task_id"]] = is_terminal
-        if is_terminal and not was_terminal and event["id"] > wait_id:
-            return False
-
-    # Linking an already-terminal parent after the wait is explicit graph
-    # repair. Idempotent links do not emit this event.
-    linked = []
-    for event in conn.execute(
-        "SELECT payload FROM task_events WHERE task_id = ? AND id > ? "
-        "AND kind = 'linked'",
-        (task_id, wait_id),
-    ).fetchall():
-        parent = _json_dict(event["payload"]).get("parent")
-        if parent:
-            linked.append(parent)
-    if linked:
-        marks = ",".join("?" * len(linked))
-        if conn.execute(
-            f"SELECT 1 FROM tasks WHERE id IN ({marks}) "
-            "AND status IN ('done', 'archived') LIMIT 1",
-            tuple(linked),
-        ).fetchone():
-            return False
-
-    # Removing an unresolved edge releases the wait when every remaining edge
-    # is terminal. The post-wait event distinguishes repair from a stale wait.
-    unlinked = conn.execute(
-        "SELECT 1 FROM task_events WHERE task_id = ? AND id > ? "
-        "AND kind = 'unlinked' LIMIT 1",
-        (task_id, wait_id),
-    ).fetchone()
-    if unlinked and not conn.execute(
-        f"SELECT 1 FROM tasks WHERE id IN ({placeholders}) "
-        "AND status NOT IN ('done', 'archived') LIMIT 1",
-        tuple(parents),
-    ).fetchone():
-        return False
-    return True
 
 
 def _latest_event(
@@ -2510,11 +2017,6 @@ def recompute_ready(conn: sqlite3.Connection, failure_limit: int | None = None) 
             cur_status = row["status"]
             if cur_status == "blocked" and _has_sticky_block(conn, task_id):
                 # Explicit human-intervention block; only ``unblock_task`` may exit it.
-                continue
-            if cur_status == "todo" and _dependency_wait_should_park(conn, task_id):
-                # A dependency wait with no newly resolved parent must remain
-                # parked; promoting it would immediately re-run the worker
-                # that just declared the dependency unavailable.
                 continue
             parents = conn.execute(
                 "SELECT t.status FROM tasks t "
@@ -3295,7 +2797,7 @@ def _cleaned_artifact_paths(metadata: Any) -> list[str]:
 def _completed_event_payload(
     result: Optional[str], event_summary: Optional[str], verified_cards: list[str], metadata: Any,
 ) -> dict:
-    """``completed`` event payload: first summary line (bounded for transport) so gateway
+    """``completed`` event payload: first summary line (400 chars) so gateway
     notifiers / dashboard WS render without a second round-trip; verified
     cards; and ``metadata["artifacts"]`` promoted so the notifier can upload
     them as native attachments without fetching the run row."""
@@ -3306,7 +2808,7 @@ def _completed_event_payload(
     # ignored the config (#18994).
     payload: dict = {
         "result_len": len(result) if result else 0,
-        "summary": _first_line(event_summary, _EVENT_PAYLOAD_DETAIL_MAX) or None,
+        "summary": _first_line(event_summary, 400) or None,
     }
     if verified_cards:
         payload["verified_cards"] = verified_cards
@@ -3581,8 +3083,7 @@ def edit_task(
 
 def block_task(
     conn: sqlite3.Connection, task_id: str, *, reason: Optional[str] = None,
-    kind: Optional[str] = None, owner: Optional[str] = None,
-    expected_run_id: Optional[int] = None,
+    kind: Optional[str] = None, expected_run_id: Optional[int] = None,
 ) -> bool:
     """``running``/``ready`` -> ``blocked`` (or ``todo`` / ``triage``, see
     :func:`_route_block`). ``kind='dependency'`` with no incomplete parent is
@@ -3600,15 +3101,9 @@ def block_task(
     """
     if kind is not None and kind not in VALID_BLOCK_KINDS:
         raise ValueError(f"block kind must be one of {sorted(VALID_BLOCK_KINDS)} or None")
-    if owner is not None and owner not in VALID_BLOCK_OWNERS:
-        raise ValueError(f"block owner must be one of {sorted(VALID_BLOCK_OWNERS)} or None")
-    # Only explicit coordinator ownership can suppress the passive alert.
-    # Omitted ownership retains the human escalation path.
-    effective_owner = owner
     with write_txn(conn):
         cur_row = conn.execute(
-            "SELECT status, block_kind, block_recurrences, current_run_id "
-            "FROM tasks WHERE id = ?", (task_id,),
+            "SELECT status, block_kind, block_recurrences FROM tasks WHERE id = ?", (task_id,),
         ).fetchone()
         if cur_row is None:
             return False
@@ -3634,32 +3129,6 @@ def block_task(
                 "kind": kind, "reason": reason, "classified_in_place": True,
             })
             return True
-        # Fork: a worker whose own run is still open but no longer current (a reclaim raced its
-        # block) closes that stale run and blocks against the current one instead of failing.
-        db_current_run = cur_row["current_run_id"]
-        if (
-            expected_run_id is not None
-            and cur_row["status"] == "running"
-            and db_current_run is not None
-            and int(expected_run_id) != int(db_current_run)
-        ):
-            owns_run = conn.execute(
-                "SELECT 1 FROM task_runs WHERE id = ? AND task_id = ? "
-                "AND status = 'running' AND ended_at IS NULL LIMIT 1",
-                (int(expected_run_id), task_id),
-            ).fetchone()
-            if owns_run:
-                conn.execute(
-                    "UPDATE task_runs SET status = 'reclaimed', outcome = 'reclaimed', "
-                    "ended_at = ?, claim_lock = NULL, claim_expires = NULL, worker_pid = NULL "
-                    "WHERE id = ? AND task_id = ? AND ended_at IS NULL",
-                    (int(time.time()), int(expected_run_id), task_id),
-                )
-                _append_event(
-                    conn, task_id, "block_run_reconciled",
-                    {"worker_run_id": int(expected_run_id), "current_run_id": db_current_run},
-                )
-                expected_run_id = db_current_run
         source_status = _retry_status_for_run(conn, task_id) if cur_row["status"] == "running" else "ready"
         requested_kind = kind
         rekind_reason = None
@@ -3672,7 +3141,7 @@ def block_task(
             rekind_reason = "no_open_parent"
         new_status, event_kind, set_sql, params, payload = _route_block(
             kind, reason, source_status, prev_kind=_row_get(cur_row, "block_kind"),
-            prev_recurrences=int(_row_get(cur_row, "block_recurrences") or 0), owner=effective_owner,
+            prev_recurrences=int(_row_get(cur_row, "block_recurrences") or 0),
         )
         if rekind_reason:
             payload["requested_kind"] = requested_kind
@@ -3704,7 +3173,7 @@ def block_task(
 
 def _route_block(
     kind: Optional[str], reason: Optional[str], source_status: str, *,
-    prev_kind: Optional[str], prev_recurrences: int, owner: Optional[str],
+    prev_kind: Optional[str], prev_recurrences: int,
 ) -> tuple[str, str, str, tuple, dict]:
     """``(new_status, event_kind, set_sql, params, payload)`` for :func:`block_task`.
 
@@ -3719,15 +3188,12 @@ def _route_block(
     (un-typed None compares equal to a prior un-typed block). At
     ``BLOCK_RECURRENCE_LIMIT`` the task routes to ``triage`` for a human.
     """
-    payload = {"reason": reason, "kind": kind, "owner": owner, "source_status": source_status}
+    payload = {"reason": reason, "kind": kind, "source_status": source_status}
     if kind == "dependency":
         return "todo", "dependency_wait", "block_kind    = ?", (kind,), payload
     recurrences = prev_recurrences + 1 if prev_kind == kind else 1
     set_sql = "block_kind    = ?,\n                       block_recurrences = ?"
-    payload = {
-        "reason": reason, "kind": kind, "owner": owner,
-        "recurrences": recurrences, "source_status": source_status,
-    }
+    payload = {"reason": reason, "kind": kind, "recurrences": recurrences, "source_status": source_status}
     if recurrences >= BLOCK_RECURRENCE_LIMIT:
         payload["limit"] = BLOCK_RECURRENCE_LIMIT
         return "triage", "block_loop_detected", set_sql, (kind, recurrences), payload
@@ -4240,11 +3706,6 @@ def specify_triage_task(
         ).fetchone()
         if existing is None:
             return False
-        next_title = title.strip() if title is not None else existing["title"]
-        next_body = body if body is not None else existing["body"]
-        next_assignee = assignee if assignee is not None else existing["assignee"]
-        if _is_spec_less(next_title, next_body, next_assignee):
-            return False
         sets: list[str] = ["status = 'todo'"]
         params: list[Any] = []
         changed_fields: list[str] = []
@@ -4309,9 +3770,7 @@ def archive_task(conn: sqlite3.Connection, task_id: str, *, signal_fn=None) -> b
         prev_pid, prev_lock, prev_started = row["worker_pid"], row["claim_lock"], row["worker_started_at"]
         cur = conn.execute(
             "UPDATE tasks SET status = 'archived', "
-            "    claim_lock = NULL, claim_expires = NULL, worker_pid = NULL, worker_started_at = NULL, "
-            "    archived_at = CAST(strftime('%s','now') AS INTEGER), "
-            "    completed_at = COALESCE(completed_at, CAST(strftime('%s','now') AS INTEGER)) "
+            "    claim_lock = NULL, claim_expires = NULL, worker_pid = NULL, worker_started_at = NULL "
             "WHERE id = ? AND status != 'archived'", (task_id,),
         )
         if cur.rowcount != 1:
@@ -4335,15 +3794,6 @@ def archive_task(conn: sqlite3.Connection, task_id: str, *, signal_fn=None) -> b
 
 def _delete_task_relations(conn: sqlite3.Connection, task_id: str) -> None:
     """Delete every row referencing ``task_id`` (schema has no ON DELETE CASCADE)."""
-    children = conn.execute(
-        "SELECT child_id FROM task_links WHERE parent_id = ? AND child_id != ?",
-        (task_id, task_id),
-    ).fetchall()
-    for child in children:
-        _append_event(
-            conn, child["child_id"], "unlinked",
-            {"parent": task_id, "child": child["child_id"]},
-        )
     conn.execute("DELETE FROM task_links WHERE parent_id = ? OR child_id = ?", (task_id, task_id))
     for table in ("task_comments", "task_events", "task_runs", "kanban_notify_subs"):
         conn.execute(f"DELETE FROM {table} WHERE task_id = ?", (task_id,))
@@ -4719,86 +4169,20 @@ from hermes_cli.kanban_db_connect import (
     init_db,
     write_txn,
 )
-from hermes_cli import kanban_db_connect as _kanban_db_connect
-
-_migrate_upstream = _kanban_db_connect._migrate_add_optional_columns
-
-
-def _migrate_with_fork_columns(conn: sqlite3.Connection) -> None:
-    _migrate_upstream(conn)
-    columns = {row["name"] for row in conn.execute("PRAGMA table_info(tasks)")}
-    if "archived_at" not in columns:
-        conn.execute("ALTER TABLE tasks ADD COLUMN archived_at INTEGER")
-    conn.execute(
-        """UPDATE tasks SET archived_at = (
-               SELECT MAX(created_at) FROM task_events
-               WHERE task_events.task_id = tasks.id AND task_events.kind = 'archived')
-           WHERE status = 'archived' AND archived_at IS NULL""")
-    terminal_ts = (
-        "CASE WHEN status = 'archived' THEN COALESCE(archived_at, completed_at) "
-        "ELSE completed_at END")
-    expected_index_sql = (
-        "CREATE INDEX idx_tasks_terminal_window ON tasks("
-        f"status, ({terminal_ts} IS NULL), {terminal_ts} DESC, created_at DESC, id DESC)")
-    existing_index = conn.execute(
-        "SELECT sql FROM sqlite_master WHERE type = 'index' "
-        "AND name = 'idx_tasks_terminal_window'"
-    ).fetchone()
-    if existing_index is None:
-        conn.execute(expected_index_sql)
-    elif re.sub(r"\s+", "", existing_index[0]).casefold() != re.sub(
-        r"\s+", "", expected_index_sql
-    ).casefold():
-        conn.execute("DROP INDEX idx_tasks_terminal_window")
-        conn.execute(expected_index_sql)
-    # Canonicalize legacy mixed-case babysit keys during the same forced
-    # migration pass that repairs the fork-owned columns. GitHub slugs are
-    # case-insensitive, so old rows must match newly derived keys.
-    for row in conn.execute(
-        "SELECT id, idempotency_key FROM tasks "
-        "WHERE idempotency_key LIKE 'babysit:%'"
-    ).fetchall():
-        canonical = _canonicalize_babysit_key(row["idempotency_key"])
-        if canonical != row["idempotency_key"]:
-            conn.execute(
-                "UPDATE tasks SET idempotency_key = ? WHERE id = ?",
-                (canonical, row["id"]),
-            )
-
-
-_kanban_db_connect._migrate_add_optional_columns = _migrate_with_fork_columns
-_connect_upstream = _kanban_db_connect.connect
-
-
-def connect(db_path: Optional[Path] = None, *, board: Optional[str] = None) -> sqlite3.Connection:
-    """FD-guarded wrapper around the decomposed connection implementation."""
-    _assert_fd_headroom()
-    return _connect_upstream(db_path=db_path, board=board)
-
-
-# The helper's connect_closing() resolves its module global at call time, so
-# this keeps every direct/helper caller on the same corruption guard.
-_kanban_db_connect.connect = connect
-connect_closing = _kanban_db_connect.connect_closing
 from hermes_cli.kanban_db_workspace import (
     _cleanup_workspace,
-    _ensure_git_worktree,
     _is_managed_scratch_path,
     _managed_scratch_path_info,
     _scratch_workspace,
-    _worktree_base_ref,
 )
 from hermes_cli.kanban_db_dispatch import (
     DEFAULT_FAILURE_LIMIT,
     DEFAULT_RATE_LIMIT_COOLDOWN_SECONDS,
     DispatchResult,
     _clear_failure_counter,
-    _default_spawn,
     _defer_reclaim_for_live_worker,
     _pid_alive,
     _record_task_failure,
-    _remote_worker_spawn_dir,
-    _resolve_worker_terminal_config,
     _terminate_reclaimed_worker,
     _worker_alive,
     _worker_survived_termination,

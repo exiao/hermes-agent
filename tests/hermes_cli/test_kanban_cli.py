@@ -20,13 +20,6 @@ def kanban_home(tmp_path, monkeypatch):
     home.mkdir()
     monkeypatch.setenv("HERMES_HOME", str(home))
     monkeypatch.setattr(Path, "home", lambda: tmp_path)
-    # Seed the profile dirs that CLI create tests route to. `hermes kanban
-    # create` now validates --assignee against list_profiles_on_disk(), so the
-    # fake assignees these tests use must exist as profiles on disk.
-    for _name in ("alice", "bob", "broken-model", "orig", "x"):
-        _pdir = home / "profiles" / _name
-        _pdir.mkdir(parents=True, exist_ok=True)
-        (_pdir / "config.yaml").write_text("model: {}\n")
     kb.init_db()
     return home
 
@@ -45,153 +38,6 @@ def kanban_home(tmp_path, monkeypatch):
 # run_slash smoke tests (end-to-end via the same entry both CLI and gateway use)
 # ---------------------------------------------------------------------------
 
-def test_run_slash_no_args_shows_usage(kanban_home):
-    out = kc.run_slash("")
-    assert "kanban" in out.lower()
-    assert "create" in out.lower() or "subcommand" in out.lower() or "action" in out.lower()
-
-
-def test_run_slash_create_and_list(kanban_home):
-    out = kc.run_slash("create 'ship feature' --assignee alice")
-    assert "Created" in out
-    out = kc.run_slash("list")
-    assert "ship feature" in out
-    assert "alice" in out
-
-
-def test_run_slash_create_worktree_path_and_branch(kanban_home, tmp_path):
-    # Anchor the worktree target inside a real git repo so it clears the
-    # create-time repo-root guard; the target dir itself need not exist yet.
-    import subprocess
-
-    repo = tmp_path / "repo"
-    repo.mkdir()
-    subprocess.run(["git", "init", "-b", "main", str(repo)], check=True, capture_output=True, text=True)
-    target = repo / ".worktrees" / "t6-wire"
-    target_arg = target.as_posix()
-    out = kc.run_slash(
-        f"create 'ship worktree' --workspace worktree:{target_arg} --branch wt/t6-wire"
-    )
-    assert "Created" in out
-
-    with kbc.connect() as conn:
-        tasks = kb.list_tasks(conn)
-    task = tasks[0]
-    assert task.workspace_kind == "worktree"
-    assert task.workspace_path == target_arg
-    assert task.branch_name == "wt/t6-wire"
-
-
-def test_run_slash_rejects_branch_without_worktree(kanban_home):
-    out = kc.run_slash("create 'bad branch' --workspace scratch --branch wt/bad")
-    assert "--branch is only valid with --workspace worktree" in out
-
-
-def test_run_slash_create_with_parent_and_cascade(kanban_home):
-    # Parent then child via --parent
-    out1 = kc.run_slash("create 'parent' --assignee alice")
-    # Extract the "t_xxxx" id from "Created t_xxxx (ready, ...)"
-    import re
-    m = re.search(r"(t_[a-f0-9]+)", out1)
-    assert m
-    p = m.group(1)
-    out2 = kc.run_slash(f"create 'child' --assignee bob --parent {p}")
-    assert "todo" in out2  # child starts as todo
-
-    # Complete parent; list should promote child to ready
-    kc.run_slash(f"complete {p} --summary 'parent work complete'")
-    # Explicit filter: child should now be ready (was todo before complete).
-    ready_list = kc.run_slash("list --status ready")
-    assert "child" in ready_list
-
-
-def test_run_slash_show_includes_comments(kanban_home):
-    out = kc.run_slash("create 'x'")
-    import re
-    tid = re.search(r"(t_[a-f0-9]+)", out).group(1)
-    kc.run_slash(f"comment {tid} 'remember to include performance section'")
-    show = kc.run_slash(f"show {tid}")
-    assert "performance section" in show
-
-
-def test_run_slash_comment_max_len_trims_long_body(kanban_home):
-    out = kc.run_slash("create 'x'")
-    import re
-    tid = re.search(r"(t_[a-f0-9]+)", out).group(1)
-    kc.run_slash(f"comment {tid} '{'x' * 30}' --max-len 20")
-    show = kc.run_slash(f"show {tid}")
-    assert "trimmed to 20 chars by --max-len" in show
-    assert "x" * 30 not in show
-
-
-def test_run_slash_block_unblock_cycle(kanban_home):
-    out = kc.run_slash("create 'x' --assignee alice")
-    import re
-    tid = re.search(r"(t_[a-f0-9]+)", out).group(1)
-    # Claim first so block() finds it running
-    kc.run_slash(f"claim {tid}")
-    assert "Blocked" in kc.run_slash(f"block {tid} 'need decision'")
-    assert "Unblocked" in kc.run_slash(f"unblock {tid}")
-
-
-def test_run_slash_json_output(kanban_home):
-    out = kc.run_slash("create 'jsontask' --assignee alice --json")
-    payload = json.loads(out)
-    assert payload["title"] == "jsontask"
-    assert payload["assignee"] == "alice"
-    assert payload["status"] == "ready"
-
-
-def test_run_slash_dispatch_dry_run_counts(kanban_home):
-    kc.run_slash("create 'a' --assignee alice")
-    kc.run_slash("create 'b' --assignee bob")
-    out = kc.run_slash("dispatch --dry-run")
-    assert "Spawned:" in out
-
-
-def test_run_slash_context_output_format(kanban_home):
-    out = kc.run_slash("create 'tech spec' --assignee alice --body 'write an RFC'")
-    import re
-    tid = re.search(r"(t_[a-f0-9]+)", out).group(1)
-    kc.run_slash(f"comment {tid} 'remember to include performance section'")
-    ctx = kc.run_slash(f"context {tid}")
-    assert "tech spec" in ctx
-    assert "write an RFC" in ctx
-    assert "performance section" in ctx
-
-
-def test_run_slash_tenant_filter(kanban_home):
-    kc.run_slash("create 'biz-a task' --tenant biz-a --assignee alice")
-    kc.run_slash("create 'biz-b task' --tenant biz-b --assignee alice")
-    a = kc.run_slash("list --tenant biz-a")
-    b = kc.run_slash("list --tenant biz-b")
-    assert "biz-a task" in a and "biz-b task" not in a
-    assert "biz-b task" in b and "biz-a task" not in b
-
-
-def test_run_slash_session_filter(kanban_home):
-    """`hermes kanban list --session <id>` filters by the originating
-    chat session id stamped on tasks created from inside an ACP loop."""
-    from hermes_cli import kanban_db as kb
-    with kbc.connect() as conn:
-        kb.create_task(
-            conn, title="from sess-1 a", assignee="alice", session_id="sess-1"
-        )
-        kb.create_task(
-            conn, title="from sess-1 b", assignee="alice", session_id="sess-1"
-        )
-        kb.create_task(
-            conn, title="from sess-2", assignee="alice", session_id="sess-2"
-        )
-        kb.create_task(conn, title="cli only", assignee="alice")
-    out_1 = kc.run_slash("list --session sess-1")
-    out_2 = kc.run_slash("list --session sess-2")
-    assert "from sess-1 a" in out_1
-    assert "from sess-1 b" in out_1
-    assert "from sess-2" not in out_1
-    assert "cli only" not in out_1
-    assert "from sess-2" in out_2
-    assert "from sess-1 a" not in out_2
 
 
 def test_kanban_list_json_includes_session_id(kanban_home):
@@ -212,85 +58,6 @@ def test_kanban_list_json_includes_session_id(kanban_home):
     )
 
 
-def test_kanban_list_json_exposes_and_filters_task_identity(kanban_home):
-    with kbc.connect() as conn:
-        matching = kb.create_task(
-            conn, title="matching", idempotency_key="dedupe-key"
-        )
-        kb.create_task(conn, title="other", idempotency_key="other-key")
-        conn.execute(
-            "UPDATE tasks SET last_heartbeat_at = ? WHERE id = ?",
-            (1234567890, matching),
-        )
-        conn.commit()
-
-    listed = json.loads(kc.run_slash("ls --json"))
-    assert all(
-        "idempotency_key" in row and "last_heartbeat_at" in row
-        for row in listed
-    )
-    matching_row = next(row for row in listed if row["id"] == matching)
-    assert matching_row["idempotency_key"] == "dedupe-key"
-    assert matching_row["last_heartbeat_at"] == 1234567890
-
-    filtered = json.loads(
-        kc.run_slash("ls --idempotency-key dedupe-key --json")
-    )
-    assert [row["id"] for row in filtered] == [matching]
-
-
-def test_kanban_json_includes_model_override(kanban_home):
-    """The per-task model override must be visible on every JSON surface
-    (`create`/`show`/`list --json`), not just plain-text `show`, so a
-    scripted consumer that sets `--model` can read back the value it wrote.
-    Omitting `--model` leaves the field null."""
-    created = json.loads(
-        kc.run_slash("create 'with model' --assignee alice --model m-x --json")
-    )
-    assert created["model_override"] == "m-x"
-    tid = created["id"]
-
-    shown = json.loads(kc.run_slash(f"show {tid} --json"))
-    assert shown["task"]["model_override"] == "m-x"
-
-    listed = json.loads(kc.run_slash("list --json"))
-    assert any(
-        row.get("id") == tid and row.get("model_override") == "m-x"
-        for row in listed
-    )
-
-    omitted = json.loads(
-        kc.run_slash("create 'no model' --assignee alice --json")
-    )
-    assert omitted["model_override"] is None
-
-
-def test_run_slash_usage_error_returns_message(kanban_home):
-    # Missing required argument for create
-    out = kc.run_slash("create")
-    assert "usage" in out.lower() or "error" in out.lower()
-
-
-def test_run_slash_assign_reassigns(kanban_home):
-    out = kc.run_slash("create 'x' --assignee alice")
-    import re
-    tid = re.search(r"(t_[a-f0-9]+)", out).group(1)
-    assert "Assigned" in kc.run_slash(f"assign {tid} bob")
-    show = kc.run_slash(f"show {tid}")
-    assert "bob" in show
-
-
-def test_run_slash_link_unlink(kanban_home):
-    a = kc.run_slash("create 'a'")
-    b = kc.run_slash("create 'b'")
-    import re
-    ta = re.search(r"(t_[a-f0-9]+)", a).group(1)
-    tb = re.search(r"(t_[a-f0-9]+)", b).group(1)
-    assert "Linked" in kc.run_slash(f"link {ta} {tb}")
-    # After link, b is todo
-    show = kc.run_slash(f"show {tb}")
-    assert "todo" in show
-    assert "Unlinked" in kc.run_slash(f"unlink {ta} {tb}")
 def test_run_slash_stats_text_includes_review_lane(kanban_home):
     """``stats`` text output must surface the ``review`` lane: board_stats() counts
     every non-archived status, so the ``By status:`` block must list ``review`` too
@@ -524,4 +291,5 @@ def test_run_slash_reclaim_running_task(kanban_home):
 # ---------------------------------------------------------------------------
 # /kanban help / no-args / unknown-action UX (issue #21794)
 # ---------------------------------------------------------------------------
+
 

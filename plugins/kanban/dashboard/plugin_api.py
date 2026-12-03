@@ -13,11 +13,9 @@ import asyncio
 import importlib
 import json
 import logging
-import math
 import re
 import sqlite3
 import time
-import threading
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing, contextmanager
 from dataclasses import asdict
@@ -31,7 +29,6 @@ from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
 
 from hermes_cli import kanban_db
-from hermes_constants import get_hermes_home
 from hermes_cli import kanban_workflow
 from hermes_cli.web_read_coalescing import coalesced_read
 from hermes_cli import kanban_db_connect as kbc
@@ -44,19 +41,6 @@ from hermes_cli.kanban_db import KANBAN_ATTACHMENT_MAX_BYTES, _collision_free_pa
 log = logging.getLogger(__name__)
 
 router = APIRouter()
-
-_SQLITE_IN_CHUNK_SIZE = 500
-
-
-def _sqlite_chunks(values, size: int = _SQLITE_IN_CHUNK_SIZE):
-    """SQLite-host-parameter-safe slices of a large ``IN`` list (kept local: the plugin stays on
-    the published plugin API instead of importing ``hermes_cli.sqlite_util``)."""
-    for i in range(0, len(values), size):
-        yield values[i:i + size]
-
-
-_SQLITE_INT_MIN = -(2**63)
-_SQLITE_INT_MAX = 2**63 - 1
 
 _BOARD_Q = Query(None, description="Kanban board slug (omit for current)")
 
@@ -188,9 +172,6 @@ def _errors_to_500(prefix: str) -> Iterator[None]:
 # Dashboard columns, left-to-right ("archived" is a filter toggle, not a column), from the
 # one workflow definition. A status missing here gets mis-bucketed into ``todo``.
 BOARD_COLUMNS: list[str] = list(kanban_workflow.DEFAULT_WORKFLOW.keys())
-_DIAGNOSTIC_TERMINAL_STATUSES = frozenset({"done", "archived"})
-_DIAGNOSTIC_WARNING_REINCLUDE_STATUSES = frozenset({"done"})
-_WARNING_EVENT_KINDS = ("completion_blocked_hallucination", "suspected_hallucinated_references")
 
 _CARD_SUMMARY_PREVIEW_CHARS = 200
 
@@ -222,179 +203,41 @@ def _placeholders(ids: list) -> str:
     return ",".join(["?"] * len(ids))
 
 
-def _compute_task_diagnostics(
-    conn: sqlite3.Connection,
-    task_ids: Optional[list[str]] = None,
-) -> dict[str, list[dict]]:
-    """Run the diagnostic rule engine against every task (or a subset)
-    and return ``{task_id: [diagnostic_dict, ...]}``.
-
-    Tasks with no active diagnostics are omitted from the result.
-    Uses ``hermes_cli.kanban_diagnostics`` — see that module for the
-    rule definitions.
-    """
+def _compute_task_diagnostics(conn: sqlite3.Connection, task_ids: Optional[list[str]] = None) -> dict[str, list[dict]]:
+    """``{task_id: [diagnostic_dict, ...]}`` (tasks with none omitted) via three aggregate
+    queries (tasks, events, runs) — slurps the board; paginate if profiling shows a hotspot."""
     from hermes_cli.config import load_config
 
+    if task_ids is not None and not task_ids:
+        return {}
     diag_config = kd.config_from_runtime_config(load_config())
-
-    # Build the candidate task list. We need each task's row + its
-    # events + its runs. Doing N separate queries works but scales
-    # poorly; do three aggregate queries instead.
     if task_ids is not None:
-        if not task_ids:
-            return {}
-        rows = []
-        for chunk in _sqlite_chunks(task_ids, _SQLITE_IN_CHUNK_SIZE):
-            placeholders = ",".join(["?"] * len(chunk))
-            rows.extend(
-                conn.execute(
-                    f"SELECT * FROM tasks WHERE id IN ({placeholders})",
-                    tuple(chunk),
-                ).fetchall()
-            )
+        rows = conn.execute(f"SELECT * FROM tasks WHERE id IN ({_placeholders(task_ids)})", tuple(task_ids)).fetchall()
     else:
-        # Board-load path. Three rules can fire on a card that is NOT live/stuck:
-        # ``hallucinated_cards`` (a blocked completion leaves the card in its
-        # prior state), ``prose_phantom_refs`` (an advisory that fires on a
-        # *successful* completion, so it legitimately surfaces on a ``done``
-        # card), and ``block_unblock_cycling`` (no current-status gate; it only
-        # counts recent blocked/unblocked events). The first two key off the
-        # ``_WARNING_EVENT_KINDS`` events. Every other rule requires a live/stuck
-        # status. So the candidate set is:
-        #   (a) all non-terminal cards, PLUS
-        #   (b) ``done`` cards that carry an active warning event, PLUS
-        #   (c) ``done`` cards with enough recent blocked/unblocked events to
-        #       potentially satisfy the block-cycle rule.
-        # ``archived`` is excluded from both branches (the prior fleet query
-        # used ``status != 'archived'``; archived is hidden from the default
-        # board/diagnostics view, so it must not surface here via a stale event).
-        # This drops the per-card event/run scan over the entire done column
-        # (hundreds of cards, ~15K-and-growing events, zero badges) — the
-        # actual hotspot — while preserving every diagnostic that can fire.
-        #
-        # Branch (b) uses a correlated ``EXISTS`` (not ``IN (SELECT DISTINCT
-        # ... WHERE kind ...)``): ``task_events`` has no index on ``kind``, so
-        # the ``IN`` form forces a full table scan of the (growing) event log.
-        # ``EXISTS (... WHERE e.task_id = t.id AND e.kind IN (...))`` lets SQLite
-        # drive the ``idx_events_task`` index (leading column ``task_id``) and
-        # probe only the small set of done cards. ``UNION ALL`` (not ``UNION``)
-        # because the three branches are made disjoint — no dedup needed.
-        #
-        # The re-include predicate matches the rule engine's
-        # ``_active_hallucination_events``: a warning event counts only when no
-        # ``completed``/``edited`` event arrives *strictly after* it (greater
-        # ``id``). A done card whose warning was later cleared by a subsequent
-        # completion/edit yields zero badges, so re-including it would just
-        # re-materialise its (potentially large) event/run history on every
-        # board load for nothing — the inner ``NOT EXISTS`` excludes it. Both
-        # correlated subqueries filter on ``e.task_id = t.id``, so each rides
-        # the ``idx_events_task`` index rather than scanning the event log.
-        # Branch (c) uses the same task_id-leading index and a cheap count
-        # prefilter; the exact transition count remains inside the rule engine
-        # after the candidate's event history is materialised. It excludes cards
-        # already admitted by branch (b) so ``UNION ALL`` cannot duplicate rows.
-        terminal = tuple(sorted(_DIAGNOSTIC_TERMINAL_STATUSES))
-        reinclude = tuple(sorted(_DIAGNOSTIC_WARNING_REINCLUDE_STATUSES))
-        status_ph = ",".join(["?"] * len(terminal))
-        reinclude_ph = ",".join(["?"] * len(reinclude))
-        kind_ph = ",".join(["?"] * len(_WARNING_EVENT_KINDS))
-        try:
-            block_cycle_threshold = kd._positive_int(
-                diag_config.get("block_cycle_threshold"), 3,
-            )
-        except OverflowError:
-            block_cycle_threshold = 3
-        if block_cycle_threshold > _SQLITE_INT_MAX:
-            block_cycle_threshold = 3
-        try:
-            block_cycle_window_seconds = float(
-                diag_config.get("block_cycle_window_seconds", 24 * 3600),
-            )
-        except (TypeError, ValueError):
-            block_cycle_window_seconds = 24 * 3600
-        if not math.isfinite(block_cycle_window_seconds):
-            block_cycle_window_seconds = 24 * 3600
-        block_cycle_cutoff = int(
-            time.time() - block_cycle_window_seconds,
-        )
-        if not _SQLITE_INT_MIN <= block_cycle_cutoff <= _SQLITE_INT_MAX:
-            block_cycle_cutoff = int(time.time() - (24 * 3600))
-        rows = conn.execute(
-            f"SELECT * FROM tasks WHERE status NOT IN ({status_ph}) "
-            f"UNION ALL "
-            f"SELECT t.* FROM tasks t WHERE t.status IN ({reinclude_ph}) "
-            f"AND EXISTS (SELECT 1 FROM task_events e "
-            f"            WHERE e.task_id = t.id AND e.kind IN ({kind_ph}) "
-            f"            AND NOT EXISTS (SELECT 1 FROM task_events c "
-            f"                WHERE c.task_id = t.id "
-            f"                AND c.kind IN ('completed', 'edited') "
-            f"                AND c.id > e.id)) "
-            f"UNION ALL "
-            f"SELECT t.* FROM tasks t WHERE t.status IN ({reinclude_ph}) "
-            f"AND (SELECT COUNT(*) FROM task_events e "
-            f"     WHERE e.task_id = t.id "
-            f"     AND e.kind = 'blocked' "
-            f"     AND e.created_at >= ?) >= ? "
-            f"AND (SELECT COUNT(*) FROM task_events e "
-            f"     WHERE e.task_id = t.id "
-            f"     AND e.kind = 'unblocked' "
-            f"     AND e.created_at >= ?) >= ? "
-            f"AND NOT EXISTS (SELECT 1 FROM task_events w "
-            f"    WHERE w.task_id = t.id AND w.kind IN ({kind_ph}) "
-            f"    AND NOT EXISTS (SELECT 1 FROM task_events c "
-            f"        WHERE c.task_id = t.id "
-            f"        AND c.kind IN ('completed', 'edited') "
-            f"        AND c.id > w.id))",
-            (
-                terminal
-                + reinclude
-                + tuple(_WARNING_EVENT_KINDS)
-                + reinclude
-                + (
-                    block_cycle_cutoff,
-                    block_cycle_threshold,
-                    block_cycle_cutoff,
-                    block_cycle_threshold,
-                )
-                + tuple(_WARNING_EVENT_KINDS)
-            ),
-        ).fetchall()
-
+        rows = conn.execute("SELECT * FROM tasks WHERE status != 'archived'").fetchall()
     if not rows:
         return {}
-
-    # Index events + runs by task id. For very large boards this will
-    # slurp a lot — acceptable on the dashboard's typical working set
-    # (hundreds of tasks), but we can add pagination / filtering later
-    # if profiling shows it's a hotspot.
     row_ids = [r["id"] for r in rows]
-    # Chunked IN-lists (fork): one query per <=500 ids stays under SQLite's
-    # host-parameter limit on large boards.
+
+    task_filter = f"task_id IN ({_placeholders(row_ids)})"
+
     def _rows_by_task(query: str) -> dict[str, list]:
         by_task: dict[str, list] = {tid: [] for tid in row_ids}
-        for chunk in _sqlite_chunks(row_ids, _SQLITE_IN_CHUNK_SIZE):
-            for row in conn.execute(query.format(task_filter=f"task_id IN ({_placeholders(chunk)})"), tuple(chunk)):
-                by_task[row["task_id"]].append(row)
+        for row in conn.execute(query, row_ids):
+            by_task[row["task_id"]].append(row)
         return by_task
 
     # Liveness rules use tasks.last_heartbeat_at. The partial index skips the
     # heartbeat log while preserving arrival order within each card's history.
     events_by_task = _rows_by_task(
-        "SELECT * FROM task_events WHERE {task_filter} AND kind != 'heartbeat' ORDER BY task_id, id")
-    runs_by_task = _rows_by_task("SELECT * FROM task_runs WHERE {task_filter} ORDER BY id")
-    graph_by_task: dict[str, dict] = {}
-    for chunk in _sqlite_chunks(row_ids, _SQLITE_IN_CHUNK_SIZE):
-        graph_by_task.update(kanban_db.task_graph_contexts(conn, chunk))
+        f"SELECT * FROM task_events WHERE {task_filter} AND kind != 'heartbeat' ORDER BY task_id, id")
+    runs_by_task = _rows_by_task(f"SELECT * FROM task_runs WHERE {task_filter} ORDER BY id")
+    graph_by_task = kanban_db.task_graph_contexts(conn, row_ids)
     out: dict[str, list[dict]] = {}
     for r in rows:
         tid = r["id"]
         diags = kd.compute_task_diagnostics(
-            r,
-            events_by_task.get(tid, []),
-            runs_by_task.get(tid, []),
-            config=diag_config,
-            graph=graph_by_task.get(tid),
-        )
+            r, events_by_task[tid], runs_by_task[tid], config=diag_config, graph=graph_by_task.get(tid))
         if diags:
             out[tid] = [d.to_dict() for d in diags]
     return out
@@ -444,492 +287,72 @@ def _link_tasks(conn: sqlite3.Connection, links: dict[str, list[str]]) -> list[d
     return rows
 
 
-# ---------------------------------------------------------------------------
-# GET /board
-# ---------------------------------------------------------------------------
-
-# Terminal columns are append-only and unbounded; we window them on the
-# board-load path instead of shipping the entire history on every paint.
-# Live columns (triage/todo/scheduled/ready/running/blocked/review) are
-# naturally small and always returned in full.
-_WINDOWED_COLUMNS: frozenset[str] = frozenset({"done", "archived"})
-# Server-side default + ceiling for the ``done``/``archived`` window. The
-# default keeps first paint cheap (a recent tail, not 300+ cards). The
-# ceiling is a DoS guard against a pathological ``done_limit``, not a cap on
-# reachable history: it sits well above any realistic completed-card count so
-# an explicit "Load all" returns the whole column. (A board that genuinely
-# exceeds it should move to cursor pagination, not silently drop history.)
-_DONE_LIMIT_DEFAULT = 50
-_DONE_LIMIT_MAX = 100_000
-
-# ---------------------------------------------------------------------------
-# Short-TTL in-process cache for GET /board.
-#
-# ``get_board`` is a SYNC FastAPI route doing ~40ms of pure-Python diagnostics
-# under the GIL. Eight concurrent fetches (dispatcher tick + WS pushes + browser
-# refetches, all in the single-worker gateway process) serialize behind the GIL
-# and each take 5-6s. Memoizing the result for a couple of seconds — keyed by the
-# full query-param tuple — collapses that pileup: within the window every caller
-# replays one already-computed payload instead of recomputing under contention.
-#
-# Invalidation is time-only (no write-hook): 2-3s staleness on a board view is
-# fine, and the ``/events`` WS + poll refresh cover live updates. ``latest_event_id``
-# and ``now`` in a cache HIT are up to ~TTL seconds stale, which is acceptable.
-_BOARD_CACHE_TTL_SECONDS = 2.5
-_BOARD_CACHE: dict[tuple, tuple[float, dict[str, Any]]] = {}
-_BOARD_CACHE_LOCK = threading.Lock()
-# Monotonically-increasing generation stamp, bumped on every invalidation.
-# A board read captures it before computing (outside the lock) and refuses to
-# store its payload if the stamp moved while the compute was in flight — that
-# means a write invalidated the cache mid-compute, so the just-computed payload
-# may already be stale and must not repopulate the cache with a fresh TTL.
-_BOARD_CACHE_GEN = 0
-
-
-def _invalidate_board_cache() -> None:
-    """Drop every memoized ``/board`` payload so the next read recomputes.
-
-    The cache is time-only otherwise (2.5s TTL): a dashboard mutation that
-    lands within the window of a prior board load would keep serving the
-    pre-write payload until the entry expired, so the frontend's
-    refresh-after-mutation (``loadBoard()``) and the ``/events`` reload could
-    both replay the stale board. Every task-mutating route calls this after a
-    successful write to force a fresh compute.
-
-    A full clear (rather than a board-scoped one) is deliberate: the cache
-    only ever holds a TTL-window's worth of entries, writes are rare next to
-    the poll-driven reads, and clearing everything is impossible to get wrong
-    — it can only force an already-correct recompute, never leak a stale or
-    cross-board entry.
-
-    Bumping ``_BOARD_CACHE_GEN`` under the same lock also aborts any board read
-    that started computing before this write: it captured the old generation
-    and will decline to store a payload that predates the mutation (see
-    ``get_board``), closing the in-flight-fill race where a slow ``GET`` would
-    otherwise repopulate the cache with pre-write data right after this clear.
-    """
-    global _BOARD_CACHE_GEN
-    with _BOARD_CACHE_LOCK:
-        _BOARD_CACHE.clear()
-        _BOARD_CACHE_GEN += 1
-
-
-def _windowed_terminal_tasks(
-    conn: sqlite3.Connection,
-    status: str,
-    *,
-    tenant: Optional[str],
-    assignee: Optional[str],
-    workflow_template_id: Optional[str],
-    current_step_key: Optional[str],
-    done_limit: int,
-    done_since: Optional[int],
-) -> tuple[list[kanban_db.Task], int]:
-    """Return ``(windowed_tasks, total_count)`` for a terminal column.
-
-    The window is the most-recently-completed tail: ordered by
-    ``completed_at DESC`` (NULLs last, then ``created_at DESC`` as a
-    stable tiebreak). ``done_since`` (unix seconds) restricts to cards
-    completed at-or-after that instant; otherwise the most recent
-    ``done_limit`` are returned. ``total_count`` is the full unwindowed
-    count so the UI can render "showing N of M" and a load-more control.
-
-    Filters mirror :func:`kanban_db.list_tasks` so a windowed column is a
-    strict subset of what the full board would have shown.
-    """
-    where = ["status = ?"]
-    params: list[Any] = [status]
-    if tenant is not None:
-        where.append("tenant = ?")
-        params.append(tenant)
-    if assignee is not None:
-        where.append("assignee = ?")
-        params.append(kanban_db._canonical_assignee(assignee))
-    if workflow_template_id is not None:
-        where.append("workflow_template_id = ?")
-        params.append(workflow_template_id)
-    if current_step_key is not None:
-        where.append("current_step_key = ?")
-        params.append(current_step_key)
-    terminal_ts = (
-        "CASE WHEN status = 'archived' "
-        "THEN COALESCE(archived_at, completed_at) "
-        "ELSE completed_at END"
-    )
-    if done_since is not None:
-        where.append(f"{terminal_ts} IS NOT NULL AND {terminal_ts} >= ?")
-        params.append(int(done_since))
-    where_sql = " AND ".join(where)
-
-    total = conn.execute(
-        f"SELECT COUNT(*) AS n FROM tasks WHERE {where_sql}", params
-    ).fetchone()["n"]
-
-    # Newest terminal-event first; archived_at wins for archived cards so
-    # re-archiving a previously done card moves it back into the first window
-    # without rewriting its original completion time. NULLs sort last so any
-    # not-yet-stamped terminal rows don't crowd out real recent ones. ``id
-    # DESC`` is the final UNIQUE tiebreaker: without it, cards sharing the same
-    # terminal_ts AND created_at (realistic for bulk completions in the same
-    # second) split arbitrarily at the LIMIT boundary, so a boundary card could
-    # appear in one board refresh and vanish in the next. ``id`` is monotonic
-    # and unique, making the window deterministic.
-    order = (
-        f"ORDER BY ({terminal_ts} IS NULL), {terminal_ts} DESC, "
-        "created_at DESC, id DESC"
-    )
-    rows = conn.execute(
-        f"SELECT * FROM tasks WHERE {where_sql} {order} LIMIT ?",
-        (*params, int(done_limit)),
-    ).fetchall()
-    return [kanban_db.Task.from_row(r) for r in rows], int(total)
-
+# --- GET /board -------------------------------------------------------------
 
 def get_board(
     tenant: Optional[str] = Query(None, description="Filter to a single tenant"),
-    assignee: Optional[str] = Query(
-        None,
-        description=(
-            "Filter to a single assignee. Applied server-side BEFORE the "
-            "done/archived window is chosen, so a filtered done column shows "
-            "that assignee's recent completions rather than an unfiltered tail "
-            "the client would later empty out."
-        ),
-    ),
     include_archived: bool = Query(False),
-    board: Optional[str] = Query(None, description="Kanban board slug (omit for current)"),
-    workflow_template_id: Optional[str] = Query(
-        None, description="Restrict to tasks using this workflow template id",
-    ),
-    current_step_key: Optional[str] = Query(
-        None, description="Restrict to tasks at this workflow step key",
-    ),
-    done_limit: int = Query(
-        _DONE_LIMIT_DEFAULT,
-        ge=0,
-        description=(
-            "Max done/archived cards to return (most-recently-completed "
-            f"first). Default {_DONE_LIMIT_DEFAULT}, clamped to "
-            f"{_DONE_LIMIT_MAX}. Live columns are always full."
-        ),
-    ),
-    done_since: Optional[int] = Query(
-        None,
-        description=(
-            "Unix seconds: return only done/archived cards completed "
-            "at-or-after this instant (still bounded by done_limit's max). "
-            "Date-range affordance for the done column."
-        ),
-    ),
-):
-    """Return the board grouped by status column.
+    board: Optional[str] = _BOARD_Q,
+    workflow_template_id: Optional[str] = Query(None, description="Restrict to tasks using this workflow template id"),
+    current_step_key: Optional[str] = Query(None, description="Restrict to tasks at this workflow step key")):
+    """Full board grouped by status column; omitting ``board`` uses the active board
+    (``HERMES_KANBAN_BOARD`` env → on-disk ``current`` pointer → ``default``)."""
+    with _board_conn(board) as (board, conn):
+        tasks = kanban_db.list_tasks(
+            conn, tenant=tenant, include_archived=include_archived,
+            workflow_template_id=workflow_template_id, current_step_key=current_step_key)
+        # Link / comment / progress rollups are each one aggregate query rather than N per-task lookups.
+        link_counts: dict[str, dict[str, int]] = {}
+        for row in conn.execute("SELECT parent_id, child_id FROM task_links").fetchall():
+            link_counts.setdefault(row["parent_id"], {"parents": 0, "children": 0})["children"] += 1
+            link_counts.setdefault(row["child_id"], {"parents": 0, "children": 0})["parents"] += 1
+        comment_counts: dict[str, int] = {
+            r["task_id"]: r["n"] for r in conn.execute("SELECT task_id, COUNT(*) AS n FROM task_comments GROUP BY task_id")}
+        progress: dict[str, dict[str, int]] = {}  # per parent: children done / total, rendered as "N/M"
+        for row in conn.execute(
+            "SELECT l.parent_id AS pid, t.status AS cstatus FROM task_links l JOIN tasks t ON t.id = l.child_id").fetchall():
+            p = progress.setdefault(row["pid"], {"done": 0, "total": 0})
+            p["total"] += 1
+            p["done"] += row["cstatus"] == "done"
+        diagnostics_per_task = _compute_task_diagnostics(conn, task_ids=None)
+        latest_event_id = conn.execute("SELECT COALESCE(MAX(id), 0) AS m FROM task_events").fetchone()["m"]
+        columns: dict[str, list[dict]] = {c: [] for c in BOARD_COLUMNS}
+        if include_archived:
+            columns["archived"] = []
+        # One window-function query for latest summaries (avoids N+1); cards get a
+        # truncated preview, the full text comes from /tasks/:id.
+        summary_map = kanban_db.latest_summaries(conn, [t.id for t in tasks])
+        # One query for the active run's start per card (avoids N+1); the run
+        # clock ticks from this, not the task's first-ever start.
+        run_start_map = kanban_db.current_run_started_ats(conn, [t.id for t in tasks])
+        for t in tasks:
+            full = summary_map.get(t.id)
+            d = _task_dict(t, latest_summary=(full[:_CARD_SUMMARY_PREVIEW_CHARS] if full else None),
+                           current_run_started_at=run_start_map.get(t.id))
+            d["link_counts"] = link_counts.get(t.id, {"parents": 0, "children": 0})
+            d["comment_count"] = comment_counts.get(t.id, 0)
+            d["progress"] = progress.get(t.id)  # None when the task has no children
+            _attach_diagnostics(d, diagnostics_per_task.get(t.id))
+            columns[t.status if t.status in columns else "todo"].append(d)
 
-    The ``done`` (and ``archived`` when shown) columns are *windowed* to a
-    recent tail so the payload stays bounded as completed history grows —
-    see ``done_limit`` / ``done_since``. Each column carries an additive
-    ``total`` (full count in the DB) and ``has_more`` (bool) so the UI can
-    render "showing N of M" and a load-more / date-range control. Live
-    columns (triage/todo/scheduled/ready/running/blocked/review) are always
-    returned in full and have ``total == len(tasks)``, ``has_more == false``.
+        # Queue lanes keep the list_tasks dispatch order; the done column is
+        # history, so order it newest-completed-first. Two stable sorts compose
+        # into the "completed_at DESC NULLS LAST, id DESC" SQL key.
+        columns["done"].sort(key=lambda d: d["id"], reverse=True)
+        columns["done"].sort(key=lambda d: (d["completed_at"] is None, -(d["completed_at"] or 0)))
 
-    ``_conn()`` auto-initializes ``kanban.db`` on first call so a fresh
-    install doesn't surface a "failed to load" error on the plugin tab.
-
-    ``board`` selects which board to read from. Omitting it falls
-    through to the active board (``HERMES_KANBAN_BOARD`` env → on-disk
-    ``current`` pointer → ``default``).
-
-    Result is memoized for ``_BOARD_CACHE_TTL_SECONDS`` keyed by the full
-    resolved query-param tuple — see the cache note near ``_BOARD_CACHE``.
-    """
-    # Resolve to the *concrete* active board slug (never None) so the cache
-    # key pins the board this request actually reads. Keying on a bare ``None``
-    # would let a later request served after a board switch (CLI / another API
-    # call moves the ``current`` pointer) hit the previous board's cached entry
-    # and return its stale payload. ``get_current_board()`` walks the same
-    # resolution chain ``_conn(board=None)`` uses (env → current file → default),
-    # so the key and the read stay in lockstep.
-    board = _resolve_board(board) or kanban_db.get_current_board()
-    done_limit = min(int(done_limit), _DONE_LIMIT_MAX)
-    cache_key = (
-        str(get_hermes_home()),
-        tenant,
-        assignee,
-        include_archived,
-        board,
-        workflow_template_id,
-        current_step_key,
-        done_limit,
-        done_since,
-    )
-    now_mono = time.monotonic()
-    with _BOARD_CACHE_LOCK:
-        hit = _BOARD_CACHE.get(cache_key)
-        if hit is not None and hit[0] > now_mono:
-            return hit[1]
-        # Snapshot the generation for the store guard below. If an
-        # invalidation bumps it while we compute outside the lock, we must not
-        # store this (now-possibly-stale) payload back into the cache.
-        gen_at_miss = _BOARD_CACHE_GEN
-
-    # Cache miss (or expired). Compute outside the lock so a cold cache under
-    # concurrent load doesn't serialize every caller behind one another; a few
-    # racing computes before the first store lands is benign (identical data,
-    # last-writer-wins) and still far cheaper than every caller recomputing on
-    # every poll within the window.
-    conn = _conn(board=board)
-    try:
-        payload = _compute_board(
-            conn,
-            tenant=tenant,
-            assignee=assignee,
-            include_archived=include_archived,
-            workflow_template_id=workflow_template_id,
-            current_step_key=current_step_key,
-            done_limit=done_limit,
-            done_since=done_since,
-        )
-    finally:
-        conn.close()
-
-    expires = time.monotonic() + _BOARD_CACHE_TTL_SECONDS
-    with _BOARD_CACHE_LOCK:
-        if _BOARD_CACHE_GEN != gen_at_miss:
-            # A dashboard mutation invalidated the cache while this board was
-            # computing. The payload predates that write, so storing it would
-            # repopulate the cache with stale data right after the clear and
-            # every loadBoard() within the TTL would see the pre-write board.
-            # Return it to *this* caller (it's as fresh as anything they could
-            # have gotten) but don't cache it — the next read recomputes.
-            return payload
-        # Prune expired entries before inserting so the cache stays bounded.
-        # ``done_since`` is a caller-supplied unix timestamp, so a client that
-        # polls with ``done_since=now`` mints a fresh key every request; without
-        # this sweep those dead entries would accumulate unboundedly in the
-        # long-lived gateway process. The scan is O(n) over a set that only ever
-        # holds a TTL-window's worth of distinct keys, so it stays cheap.
-        now_mono = time.monotonic()
-        for key in [k for k, v in _BOARD_CACHE.items() if v[0] <= now_mono]:
-            _BOARD_CACHE.pop(key, None)
-        _BOARD_CACHE[cache_key] = (expires, payload)
-    return payload
-
-
-def _compute_board(
-    conn: sqlite3.Connection,
-    *,
-    tenant: Optional[str],
-    assignee: Optional[str],
-    include_archived: bool,
-    workflow_template_id: Optional[str],
-    current_step_key: Optional[str],
-    done_limit: int,
-    done_since: Optional[int],
-) -> dict[str, Any]:
-    """Build the board payload for :func:`get_board` (the cacheable body).
-
-    ``done_limit`` is already clamped to ``_DONE_LIMIT_MAX`` by the caller.
-    Extracted verbatim from the old inline body so the return shape stays
-    byte-for-byte identical on a cache miss.
-    """
-    # Live (non-terminal) columns: full, naturally small. We pull
-    # everything except the windowed terminal columns here, then fetch
-    # the terminal columns separately with a bounded query so the done
-    # history never ships in full on first paint. Exclude the windowed
-    # (terminal) statuses in SQL so we never materialize the full done
-    # history just to drop it in Python.
-    live_tasks = kanban_db.list_tasks(
-        conn,
-        tenant=tenant,
-        assignee=assignee,
-        include_archived=False,
-        workflow_template_id=workflow_template_id,
-        current_step_key=current_step_key,
-        exclude_statuses=_WINDOWED_COLUMNS,
-    )
-
-    # Windowed terminal columns: done always, archived only when shown.
-    windowed_status = ["done"]
-    if include_archived:
-        windowed_status.append("archived")
-    column_totals: dict[str, int] = {}
-    windowed_tasks: list[kanban_db.Task] = []
-    for st in windowed_status:
-        tail, total = _windowed_terminal_tasks(
-            conn,
-            st,
-            tenant=tenant,
-            assignee=assignee,
-            workflow_template_id=workflow_template_id,
-            current_step_key=current_step_key,
-            done_limit=done_limit,
-            done_since=done_since,
-        )
-        windowed_tasks.extend(tail)
-        column_totals[st] = total
-
-    tasks = live_tasks + windowed_tasks
-    task_ids = [t.id for t in tasks]
-    # Pre-fetch link counts per task (cheap: one query).
-    link_counts: dict[str, dict[str, int]] = {}
-    if task_ids:
-        for chunk in _sqlite_chunks(task_ids, _SQLITE_IN_CHUNK_SIZE):
-            task_placeholders = ",".join("?" for _ in chunk)
-            for row in conn.execute(
-                "SELECT parent_id, child_id FROM task_links "
-                f"WHERE parent_id IN ({task_placeholders})",
-                chunk,
-            ).fetchall():
-                link_counts.setdefault(
-                    row["parent_id"], {"parents": 0, "children": 0}
-                )["children"] += 1
-            for row in conn.execute(
-                "SELECT parent_id, child_id FROM task_links "
-                f"WHERE child_id IN ({task_placeholders})",
-                chunk,
-            ).fetchall():
-                link_counts.setdefault(
-                    row["child_id"], {"parents": 0, "children": 0}
-                )["parents"] += 1
-
-    # Comment + event counts (both cheap aggregates).
-    comment_counts: dict[str, int] = {}
-    if task_ids:
-        for chunk in _sqlite_chunks(task_ids, _SQLITE_IN_CHUNK_SIZE):
-            task_placeholders = ",".join("?" for _ in chunk)
-            comment_counts.update(
-                {
-                    r["task_id"]: r["n"]
-                    for r in conn.execute(
-                        "SELECT task_id, COUNT(*) AS n FROM task_comments "
-                        f"WHERE task_id IN ({task_placeholders}) "
-                        "GROUP BY task_id",
-                        chunk,
-                    )
-                }
-            )
-
-    # Progress rollup: for each parent, how many children are done / total.
-    # One pass over task_links joined with child status — cheaper than
-    # N per-task queries and the plugin uses it to render "N/M".
-    progress: dict[str, dict[str, int]] = {}
-    if task_ids:
-        for chunk in _sqlite_chunks(task_ids, _SQLITE_IN_CHUNK_SIZE):
-            task_placeholders = ",".join("?" for _ in chunk)
-            for row in conn.execute(
-                "SELECT l.parent_id AS pid, t.status AS cstatus "
-                "FROM task_links l JOIN tasks t ON t.id = l.child_id "
-                f"WHERE l.parent_id IN ({task_placeholders})",
-                chunk,
-            ).fetchall():
-                p = progress.setdefault(row["pid"], {"done": 0, "total": 0})
-                p["total"] += 1
-                if row["cstatus"] == "done":
-                    p["done"] += 1
-
-    # Diagnostics rollup for this board — see kanban_diagnostics.
-    # We get the full structured list per task AND a compact
-    # summary for the card badge (so cards don't carry the detail
-    # text; the drawer fetches that via /tasks/:id or /diagnostics).
-    #
-    # Scope to the windowed working set (live columns + the bounded
-    # done/archived tail) rather than every non-archived task: the old
-    # ``task_ids=None`` form re-derived diagnostics for the entire
-    # unbounded done history on every load, which is exactly the cost
-    # this change exists to remove. Cards we don't return can't show a
-    # badge anyway.
-    diagnostics_per_task = _compute_task_diagnostics(
-        conn, task_ids=task_ids
-    )
-
-    latest_event_id = conn.execute(
-        "SELECT COALESCE(MAX(id), 0) AS m FROM task_events"
-    ).fetchone()["m"]
-
-    columns: dict[str, list[dict]] = {c: [] for c in BOARD_COLUMNS}
-    if include_archived:
-        columns["archived"] = []
-
-    # Batch-fetch the latest non-null run summary per task in one
-    # window-function query (avoids N+1 ``latest_summary`` calls
-    # for boards with hundreds of tasks). Truncated to a card-size
-    # preview here — the full text is available via /tasks/:id.
-    summary_map: dict[str, str] = {}
-    for chunk in _sqlite_chunks(task_ids, _SQLITE_IN_CHUNK_SIZE):
-        summary_map.update(kanban_db.latest_summaries(conn, chunk))
-
-    run_start_map: dict[str, int] = {}
-    for chunk in _sqlite_chunks(task_ids, _SQLITE_IN_CHUNK_SIZE):
-        run_start_map.update(kanban_db.current_run_started_ats(conn, chunk))
-
-    for t in tasks:
-        full = summary_map.get(t.id)
-        preview = (
-            full[:_CARD_SUMMARY_PREVIEW_CHARS] if full else None
-        )
-        d = _task_dict(t, latest_summary=preview, current_run_started_at=run_start_map.get(t.id))
-        d["link_counts"] = link_counts.get(t.id, {"parents": 0, "children": 0})
-        d["comment_count"] = comment_counts.get(t.id, 0)
-        d["progress"] = progress.get(t.id)  # None when the task has no children
-        diags = diagnostics_per_task.get(t.id)
-        if diags:
-            # Full list goes into the payload so the drawer can render
-            # without a second round-trip. The board-level badge only
-            # needs the summary.
-            d["diagnostics"] = diags
-            d["warnings"] = _warnings_summary_from_diagnostics(diags)
-        col = t.status if t.status in columns else "todo"
-        columns[col].append(d)
-
-    # Stable per-column ordering already applied by list_tasks
-    # (priority DESC, created_at ASC), keep as-is. The done column is
-    # history: newest-completed first. The window query orders the RAW
-    # column, where SQLite ranks any TEXT above every INTEGER, so a
-    # non-integer completed_at left by a writer that bypassed complete_task
-    # would jump the queue; re-sort on the coerced epoch (garbage -> None ->
-    # last). Two stable sorts compose into "completed_at DESC NULLS LAST, id DESC".
-    columns["done"].sort(key=lambda d: d["id"], reverse=True)
-    columns["done"].sort(key=lambda d: (d["completed_at"] is None, -(d["completed_at"] or 0)))
-
-    # List of known tenants for the UI filter dropdown.
-    tenants = [
-        r["tenant"]
-        for r in conn.execute(
-            "SELECT DISTINCT tenant FROM tasks WHERE tenant IS NOT NULL ORDER BY tenant"
-        )
-    ]
-    # Lane-by-profile sub-grouping: profiles holding non-archived tasks plus profiles configured
-    # on disk, so a freshly-added profile shows up as a (possibly empty) lane immediately.
-    assignees = [entry["name"] for entry in kanban_db.known_assignees(conn)]
-
-    # Per-column metadata. Windowed terminal columns expose the full
-    # DB count (``total``) and whether the returned tail is partial
-    # (``has_more``); live columns are always complete, so total ==
-    # number of cards returned and has_more is false.
-    def _col_meta(name: str, returned: int) -> dict[str, Any]:
-        if name in column_totals:
-            total = column_totals[name]
-            return {"total": int(total), "has_more": returned < total}
-        return {"total": int(returned), "has_more": False}
-
-    return {
-        "columns": [
-            {
-                "name": name,
-                "tasks": columns[name],
-                **_col_meta(name, len(columns[name])),
-            }
-            for name in columns.keys()
-        ],
-        "done_window": {
-            "limit": int(done_limit),
-            "since": int(done_since) if done_since is not None else None,
-        },
-        "tenants": tenants,
-        "assignees": assignees,
-        "latest_event_id": int(latest_event_id),
-        "now": int(time.time()),
-    }
+        # Queue columns keep list_tasks' dispatch order (priority DESC, created_at ASC).
+        tenants = [r["tenant"] for r in conn.execute("SELECT DISTINCT tenant FROM tasks WHERE tenant IS NOT NULL ORDER BY tenant")]
+        # List of known assignees for the lane-by-profile sub-grouping.
+        # Uses kanban_db.known_assignees so the lane set unions profiles
+        # currently holding non-archived tasks with profiles configured on
+        # disk — a freshly-added profile shows up as a (possibly empty)
+        # lane immediately, matching the assignee picker at /assignees
+        # which already uses this helper.
+        assignees = [entry["name"] for entry in kanban_db.known_assignees(conn)]
+        return {
+            "columns": [{"name": name, "tasks": columns[name]} for name in columns], "tenants": tenants,
+            "assignees": assignees, "latest_event_id": int(latest_event_id), "now": int(time.time())}
 
 
 _read_board = coalesced_read(get_board)
@@ -938,24 +361,18 @@ _read_board = coalesced_read(get_board)
 @router.get("/board")
 async def get_board_endpoint(
     tenant: Optional[str] = Query(None, description="Filter to a single tenant"),
-    assignee: Optional[str] = Query(None, description="Filter before windowing terminal history"),
     include_archived: bool = Query(False),
     board: Optional[str] = _BOARD_Q,
     workflow_template_id: Optional[str] = Query(None, description="Restrict to tasks using this workflow template id"),
     current_step_key: Optional[str] = Query(None, description="Restrict to tasks at this workflow step key"),
-    done_limit: int = Query(_DONE_LIMIT_DEFAULT, ge=0),
-    done_since: Optional[int] = Query(None),
 ):
     # Resolve selection before keying so a board switch cannot join an older read.
     return await _read_board(
         tenant=tenant,
-        assignee=assignee,
         include_archived=include_archived,
         board=board or kanban_db.get_current_board(),
         workflow_template_id=workflow_template_id,
         current_step_key=current_step_key,
-        done_limit=done_limit,
-        done_since=done_since,
     )
 
 
@@ -1006,8 +423,6 @@ class CreateTaskBody(BaseModel):
     workspace_path: Optional[str] = None
     parents: list[str] = Field(default_factory=list)
     triage: bool = False
-    dedupe_key: Optional[str] = None
-    # Permanent compatibility alias for older scripts/clients.
     idempotency_key: Optional[str] = None
     max_runtime_seconds: Optional[int] = None
     skills: Optional[list[str]] = None
@@ -1022,9 +437,8 @@ class CreateTaskBody(BaseModel):
 @router.post("/tasks")
 def create_task(payload: CreateTaskBody, board: Optional[str] = Query(None)):
     with _board_conn(board) as (board, conn), _value_error_400():
-        values = payload.model_dump()
-        values["idempotency_key"] = values.pop("dedupe_key", None) or values.get("idempotency_key")
-        task_id = kanban_db.create_task(conn, created_by="dashboard", board=board, **values)
+        # CreateTaskBody field names match create_task's keyword parameters.
+        task_id = kanban_db.create_task(conn, created_by="dashboard", board=board, **payload.model_dump())
         task = kanban_db.get_task(conn, task_id)
         body: dict[str, Any] = {"task": _task_dict(
             task, current_run_started_at=kanban_db.current_run_started_ats(conn, [task_id]).get(task_id)
@@ -1042,7 +456,6 @@ def create_task(payload: CreateTaskBody, board: Optional[str] = Query(None)):
                     body["warning"] = message
             except Exception:
                 pass  # probe failure must never block the create itself
-        _invalidate_board_cache()
         return body
 
 
@@ -1282,37 +695,27 @@ def _patch_title_body(conn, task_id: str, payload: UpdateTaskBody, board: Option
 def update_task(task_id: str, payload: UpdateTaskBody, board: Optional[str] = Query(None)):
     with _board_conn(board) as (board, conn):
         _require_task(conn, task_id)
-        mutated = False
-        try:
-            # For a combined assignee+review patch, request_review must capture
-            # the current implementer before routing to the reviewer.
-            review_assignee_deferred = payload.status == "review" and payload.assignee is not None
-            if payload.assignee is not None and not review_assignee_deferred:
-                with _map_errors(409, RuntimeError):
-                    _require_ok(kanban_db.assign_task(conn, task_id, payload.assignee or None))
-                mutated = True
-            if payload.status is not None:
-                _patch_status(conn, task_id, payload, review_assignee_deferred)
-                mutated = True
-            for wanted, apply, _refused in _OVERRIDE_OPS:
-                if wanted(payload):
-                    with _map_errors(400, ValueError, RuntimeError):
-                        ok = apply(conn, task_id, payload)
-                    _require_ok(ok)
-                    mutated = True
-            if payload.priority is not None:
-                _set_priority(conn, task_id, payload.priority, board)
-                mutated = True
-            if payload.title is not None or payload.body is not None:
-                _patch_title_body(conn, task_id, payload, board)
-                mutated = True
-            updated = kanban_db.get_task(conn, task_id)
-            return {"task": _task_dict(
-                updated, current_run_started_at=kanban_db.current_run_started_ats(conn, [task_id]).get(task_id)
-            ) if updated else None}
-        finally:
-            if mutated:
-                _invalidate_board_cache()
+        # For a combined assignee+review patch, request_review must capture the
+        # current implementer before the task is routed to the reviewer.
+        review_assignee_deferred = payload.status == "review" and payload.assignee is not None
+        if payload.assignee is not None and not review_assignee_deferred:
+            with _map_errors(409, RuntimeError):
+                _require_ok(kanban_db.assign_task(conn, task_id, payload.assignee or None))
+        if payload.status is not None:
+            _patch_status(conn, task_id, payload, review_assignee_deferred)
+        for wanted, apply, _refused in _OVERRIDE_OPS:
+            if wanted(payload):
+                with _map_errors(400, ValueError, RuntimeError):
+                    ok = apply(conn, task_id, payload)
+                _require_ok(ok)
+        if payload.priority is not None:
+            _set_priority(conn, task_id, payload.priority, board)
+        if payload.title is not None or payload.body is not None:
+            _patch_title_body(conn, task_id, payload, board)
+        updated = kanban_db.get_task(conn, task_id)
+        return {"task": _task_dict(
+            updated, current_run_started_at=kanban_db.current_run_started_ats(conn, [task_id]).get(task_id)
+        ) if updated else None}
 
 
 @router.delete("/tasks/{task_id}")
@@ -1320,7 +723,6 @@ def delete_task(task_id: str, board: Optional[str] = Query(None)):
     with _board_conn(board) as (board, conn):
         if not kanban_db.delete_task(conn, task_id):
             raise HTTPException(status_code=404, detail=f"task {task_id} not found")
-        _invalidate_board_cache()
         return {"deleted": True, "task_id": task_id}
 
 
@@ -1819,19 +1221,9 @@ def subscribe_home(task_id: str, platform: str, board: Optional[str] = Query(Non
         f"gateway.platforms.{platform}.home_channel in config.yaml.")
     with _board_conn(board) as (board, conn):
         _require_task(conn, task_id)
-        existing = conn.execute(
-            """
-            SELECT 1 FROM kanban_notify_subs
-             WHERE task_id = ? AND platform = ? AND chat_id = ? AND thread_id = ?
-            """,
-            (task_id, platform, home["chat_id"], home["thread_id"] or ""),
-        ).fetchone()
         kbn.add_notify_sub(
             conn, task_id=task_id, platform=platform, chat_id=home["chat_id"],
-            thread_id=home["thread_id"] or None, notifier_profile=_active_profile_name(),
-            # Dashboard home subscriptions lack the originating session's
-            # routing data, so they must not create a wake with a guessed DM key.
-            delivery_mode="notify" if existing is None else None)
+            thread_id=home["thread_id"] or None, notifier_profile=_active_profile_name())
         return {"ok": True, "task_id": task_id, "home_channel": home}
 
 
@@ -1881,8 +1273,6 @@ def dispatch(dry_run: bool = Query(False), max_n: int = Query(8, alias="max"), b
     """Dispatch nudge so the UI doesn't wait out the 60 s dispatcher tick."""
     with _board_conn(board) as (board, conn):
         result = kbd.dispatch_once(conn, dry_run=dry_run, max_spawn=max_n, board=board)
-        if not dry_run:
-            _invalidate_board_cache()
         try:
             return asdict(result)  # DispatchResult is a dataclass
         except TypeError:

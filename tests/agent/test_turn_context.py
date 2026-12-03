@@ -16,7 +16,7 @@ import pytest
 
 from agent.context_compressor import ContextCompressor
 from tests.fixtures.storage_seed import seed_session
-from tests.gateway.fixtures.storage_handles import close_storage_handles, storage_handle  # noqa: F401 - closes handles
+from tests.gateway.fixtures.storage_handles import close_storage_handles, storage_handle
 from agent.message_metadata import TYPED_ASK
 from agent.prompt_builder import steer_user_row
 from agent.turn_context import (

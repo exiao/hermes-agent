@@ -13,7 +13,6 @@ from contextlib import suppress
 from typing import Any, Callable, List, Optional, Tuple
 
 from agent.codex_responses_adapter import _summarize_user_message_for_log
-from agent.kanban_ownership import delegated_child_masks_kanban_ownership
 from agent.delegation_context import is_dispatcher_owned_worker_context
 from agent.interrupt_control import interrupted_during_api_call_reason
 from agent.turn_failure_copy import exit_reason_failure, stamp_failure
@@ -60,6 +59,7 @@ def _record_kanban_budget_exhausted(
     from multiple exit paths.
     """
     try:
+        from hermes_cli import kanban_db as _kb
         from hermes_cli import kanban_db_connect as _kbc
         from hermes_cli import kanban_db_dispatch as _kbd
         _conn = _kbc.connect()
@@ -175,14 +175,11 @@ def _resolve_budget_fallback(
     # was eligible, so the dispatcher learns the worker could not complete. Only the
     # dispatcher-owned worker owns the task: an in-process delegate_task child or cron run
     # inherits ``HERMES_KANBAN_TASK`` via os.environ but exhausting ITS budget must not
-    # close the parent's run and release its claim (#112817). The fork's delegated-child
-    # mask is kept as a second guard.
+    # close the parent's run and release its claim (#112817).
     _kanban_task = (
         os.environ.get("HERMES_KANBAN_TASK")
         if budget_exhausted and is_dispatcher_owned_worker_context() else None
     )
-    if delegated_child_masks_kanban_ownership():
-        _kanban_task = None
     # If running as a kanban worker, signal the dispatcher that the worker could not complete (rather than
     # treating it as a protocol violation). This applies whether the user-facing fallback came from the
     # summary call or an explicitly pending continuation; both exhausted the task budget and must advance

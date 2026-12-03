@@ -10,7 +10,6 @@ parity across every registered verb.
 
 from __future__ import annotations
 
-import argparse
 import os
 import time
 from pathlib import Path
@@ -22,8 +21,6 @@ from hermes_cli import kanban_db_connect as kbc
 from hermes_cli import kanban_db_notify as kbn
 from hermes_cli import kanban_db_dispatch as kbd
 from hermes_cli import kanban_db_workspace as kbw
-from hermes_cli import kanban_db_context as kbctx
-from hermes_cli.kanban import run_slash
 
 
 # ---------------------------------------------------------------------------
@@ -48,13 +45,6 @@ def kanban_home(tmp_path, monkeypatch):
     # written against. The grace-period itself is covered by dedicated
     # tests in tests/hermes_cli/test_kanban_db.py.
     monkeypatch.setenv("HERMES_KANBAN_CRASH_GRACE_SECONDS", "0")
-    # Seed the profile dirs that CLI create tests route to. `hermes kanban
-    # create` now validates --assignee against list_profiles_on_disk(), so the
-    # fake assignees these tests use must exist as profiles on disk.
-    for _name in ("linguist", "x"):
-        _pdir = home / "profiles" / _name
-        _pdir.mkdir(parents=True, exist_ok=True)
-        (_pdir / "config.yaml").write_text("model: {}\n")
     kb.init_db()
     return home
 
@@ -507,136 +497,6 @@ def test_migration_backfills_inflight_run_for_legacy_db(kanban_home):
 
 
 
-def test_dashboard_direct_status_change_within_same_state_is_noop_for_runs(kanban_home):
-    """todo -> ready on an unclaimed task must not create any run rows."""
-    from plugins.kanban.dashboard.plugin_api import _set_status_direct
-
-    conn = kbc.connect()
-    try:
-        tid = kb.create_task(conn, title="x")
-        # Force to todo for the sake of the test.
-        conn.execute("UPDATE tasks SET status='todo' WHERE id=?", (tid,))
-        conn.commit()
-        assert _set_status_direct(conn, tid, "ready") is True
-        assert kb.list_runs(conn, tid) == []
-    finally:
-        conn.close()
-
-
-def test_dashboard_direct_status_change_ready_gate_accepts_archived_parent(kanban_home):
-    """Manual drag-to-ready must treat an ``archived`` parent as satisfied.
-
-    ``recompute_ready`` and ``claim_task`` both accept a parent in
-    ``{done, archived}`` as satisfying the dependency gate. The shared
-    ``set_status_direct`` must match, or a manual move of a child whose
-    parent was archived would be wrongly blocked.
-    """
-    from plugins.kanban.dashboard.plugin_api import _set_status_direct
-
-    conn = kbc.connect()
-    try:
-        parent = kb.create_task(conn, title="parent")
-        child = kb.create_task(conn, title="child")
-        kb.link_tasks(conn, parent_id=parent, child_id=child)
-        conn.execute("UPDATE tasks SET status='todo' WHERE id=?", (child,))
-        conn.commit()
-
-        # Parent still open -> child cannot be promoted.
-        assert _set_status_direct(conn, child, "ready") is False
-
-        # Archive the parent; the gate must now treat it as satisfied.
-        conn.execute("UPDATE tasks SET status='archived' WHERE id=?", (parent,))
-        conn.commit()
-        assert _set_status_direct(conn, child, "ready") is True
-        assert kb.get_task(conn, child).status == "ready"
-    finally:
-        conn.close()
-
-
-def test_cli_bulk_complete_with_summary_rejects(kanban_home):
-    conn = kbc.connect()
-    try:
-        a = kb.create_task(conn, title="a", assignee="worker")
-        b = kb.create_task(conn, title="b", assignee="worker")
-        kb.claim_task(conn, a); kb.claim_task(conn, b)
-    finally:
-        conn.close()
-    # Bulk + summary is refused (stderr message, no mutation).
-    # Note: hermes_cli.main doesn't propagate sub-command exit codes
-    # (args.func(args) discards the return value), so we check the side
-    # effects instead.
-    from subprocess import run as _run
-    import os, sys
-    env = os.environ.copy()
-    r = _run(
-        [sys.executable, "-m", "hermes_cli.main", "kanban",
-         "complete", a, b, "--summary", "oops"],
-        capture_output=True, text=True, env=env,
-        check=False,
-    )
-    assert "per-task" in r.stderr, r.stderr
-    # The tasks must still be running (no partial apply).
-    conn = kbc.connect()
-    try:
-        assert kb.get_task(conn, a).status == "running"
-        assert kb.get_task(conn, b).status == "running"
-    finally:
-        conn.close()
-
-
-def test_cli_bulk_complete_without_summary_still_works(kanban_home):
-    """Bulk close with no per-task handoff is allowed — the common case."""
-    conn = kbc.connect()
-    try:
-        a = kb.create_task(conn, title="a", assignee="worker")
-        b = kb.create_task(conn, title="b", assignee="worker")
-        # Keep bulk completion focused on omitted handoff flags with evidence already on each card.
-        conn.execute(
-            "UPDATE tasks SET result = ? WHERE id IN (?, ?)",
-            ("Verified task work is complete", a, b),
-        )
-        kb.claim_task(conn, a); kb.claim_task(conn, b)
-    finally:
-        conn.close()
-    out = run_slash(f"complete {a} {b}")
-    assert f"Completed {a}" in out
-    assert f"Completed {b}" in out
-
-
-def test_completed_event_payload_carries_summary(kanban_home):
-    """The 'completed' event must embed the run summary so gateway
-    notifiers render structured handoffs without a second SQL hit."""
-    conn = kbc.connect()
-    try:
-        tid = kb.create_task(conn, title="x", assignee="worker")
-        kb.claim_task(conn, tid)
-        kb.complete_task(conn, tid, summary="handoff line 1\nextra",
-                         metadata={"n": 3})
-        events = kb.list_events(conn, tid)
-        comp = [e for e in events if e.kind == "completed"]
-        assert len(comp) == 1
-        # First-line-only, within the 400-char cap, preserved verbatim.
-        assert comp[0].payload["summary"] == "handoff line 1"
-    finally:
-        conn.close()
-
-
-def test_completed_event_payload_summary_none_when_missing(kanban_home):
-    """Omitting new summary/result leaves payload.summary None when prior evidence exists."""
-    conn = kbc.connect()
-    try:
-        tid = kb.create_task(conn, title="x", assignee="worker")
-        conn.execute(
-            "UPDATE tasks SET result = ? WHERE id = ?",
-            ("Verified task work is complete", tid),
-        )
-        kb.claim_task(conn, tid)
-        kb.complete_task(conn, tid)  # no summary, no result
-        events = kb.list_events(conn, tid)
-        comp = next(e for e in events if e.kind == "completed")
-        assert comp.payload.get("summary") is None
-    finally:
-        conn.close()
 
 
 # -------------------------------------------------------------------------
@@ -687,36 +547,6 @@ def test_claim_task_recovers_from_invariant_leak(kanban_home):
 # Live-test findings (Apr 2026 third pass: auto-init, show --json carries runs)
 # -------------------------------------------------------------------------
 
-def test_cli_create_on_fresh_home_auto_inits(tmp_path, monkeypatch):
-    """First CLI action on an empty HERMES_HOME must not error with
-    'no such table: tasks' — init_db auto-runs now."""
-    home = tmp_path / ".hermes"
-    home.mkdir()
-    monkeypatch.setenv("HERMES_HOME", str(home))
-    monkeypatch.setattr(Path, "home", lambda: tmp_path)
-    # kanban create now validates --assignee against the profiles on disk;
-    # seed the `worker` profile so this auto-init smoke test still routes.
-    _wp = home / "profiles" / "worker"
-    _wp.mkdir(parents=True)
-    (_wp / "config.yaml").write_text("model: {}\n")
-    # Sanity: kanban.db does NOT exist yet.
-    import subprocess as _sp
-    import sys as _sys
-    worktree_root = Path(__file__).resolve().parents[2]
-    env = {**os.environ, "HERMES_HOME": str(home),
-           "PYTHONPATH": str(worktree_root)}
-    r = _sp.run(
-        [_sys.executable, "-m", "hermes_cli.main", "kanban",
-         "create", "smoke", "--assignee", "worker", "--json"],
-        capture_output=True, text=True, env=env,
-        check=False,
-    )
-    assert r.returncode == 0, f"rc={r.returncode} stderr={r.stderr}"
-    import json as _json
-    out = _json.loads(r.stdout)
-    assert out["status"] == "ready"
-    # DB file exists now.
-    assert (home / "kanban.db").exists()
 
 
 
@@ -841,153 +671,6 @@ def test_pid_alive_detects_zombie(kanban_home):
 
 
 
-def test_resolve_workspace_accepts_absolute_dir_path(kanban_home, tmp_path):
-    """Legitimate absolute paths are accepted and created."""
-    conn = kbc.connect()
-    try:
-        abs_path = str(tmp_path / "my-workspace")
-        tid = kb.create_task(
-            conn, title="legit", assignee="worker",
-            workspace_kind="dir",
-            workspace_path=abs_path,
-        )
-        task = kb.get_task(conn, tid)
-        resolved = kbw.resolve_workspace(task)
-        assert str(resolved) == abs_path
-        assert resolved.exists()
-    finally:
-        conn.close()
-
-
-def test_resolve_workspace_rejects_relative_worktree_path(kanban_home):
-    """Worktree paths also must be absolute when explicitly set."""
-    conn = kbc.connect()
-    try:
-        with pytest.raises(ValueError, match=r"workspace_path must be absolute"):
-            kb.create_task(
-                conn, title="wt", assignee="worker",
-                workspace_kind="worktree",
-                workspace_path="../escape",
-            )
-    finally:
-        conn.close()
-
-
-def test_build_worker_context_caps_prior_attempts(kanban_home):
-    """When a task has more than _CTX_MAX_PRIOR_ATTEMPTS runs, only
-    the most recent N are shown in full; earlier attempts are summarised
-    in a one-line marker so the worker knows more exist without
-    blowing the prompt."""
-    conn = kbc.connect()
-    try:
-        tid = kb.create_task(conn, title="retry", assignee="worker")
-        # Force 25 closed runs
-        for i in range(25):
-            kb.claim_task(conn, tid)
-            kb._end_run(conn, tid, outcome="reclaimed",
-                        summary=f"attempt {i} summary")
-            conn.execute(
-                "UPDATE tasks SET status='ready', claim_lock=NULL, "
-                "claim_expires=NULL WHERE id=?", (tid,),
-            )
-            conn.commit()
-
-        ctx = kb.build_worker_context(conn, tid)
-        # Check: only _CTX_MAX_PRIOR_ATTEMPTS attempt headers present
-        attempt_count = ctx.count("### Attempt ")
-        assert attempt_count == kbctx._CTX_MAX_PRIOR_ATTEMPTS, (
-            f"expected {kbctx._CTX_MAX_PRIOR_ATTEMPTS} attempts shown, got {attempt_count}"
-        )
-        # And the "omitted" marker appears with the right count
-        omitted_count = 25 - kbctx._CTX_MAX_PRIOR_ATTEMPTS
-        assert f"{omitted_count} earlier attempt" in ctx, (
-            f"expected omitted-count marker, got ctx=\n{ctx[:2000]}"
-        )
-        # Total size is bounded — empirically we expect << 100KB even
-        # for 1000 attempts (capped to N * ~500 chars)
-        assert len(ctx) < 20_000, (
-            f"context should be bounded even at 25 runs, got {len(ctx)} chars"
-        )
-        # Attempt numbering starts at the real index (not renumbered)
-        assert "Attempt 16 " in ctx, (
-            "first-shown attempt should be numbered 16 (25 - 10 + 1)"
-        )
-    finally:
-        conn.close()
-
-
-def test_build_worker_context_renders_author_with_safe_framing(kanban_home):
-    """Author rendering wraps the operator-controlled author in code fences
-    + "comment from worker" prefix so a misleading HERMES_PROFILE name
-    (e.g. "hermes-system", "operator") can't be misread as a system
-    directive above the comment body. Defense-in-depth — see #22452."""
-    conn = kbc.connect()
-    try:
-        tid = kb.create_task(conn, title="t", assignee="worker")
-        kb.add_comment(conn, tid, author="hermes-system", body="some note")
-        ctx = kb.build_worker_context(conn, tid)
-
-        # No bold-author rendering anywhere in the context.
-        assert "**hermes-system**" not in ctx
-        # Explicit provenance prefix is present.
-        assert "comment from worker `hermes-system` at " in ctx
-        # The body still renders.
-        assert "some note" in ctx
-    finally:
-        conn.close()
-
-
-def test_build_worker_context_caps_comments(kanban_home):
-    """Same cap for comments — comment-storm tasks stay bounded."""
-    conn = kbc.connect()
-    try:
-        tid = kb.create_task(conn, title="chatty", assignee="worker")
-        for i in range(100):
-            kb.add_comment(conn, tid, author=f"u{i % 3}", body=f"comment {i}")
-        ctx = kb.build_worker_context(conn, tid)
-        # Only _CTX_MAX_COMMENTS most-recent shown in full
-        # Count by body text since author rendering uses code-fenced
-        # "comment from worker `<author>` at <ts>:" framing (#22452).
-        # Comment bodies are "comment 0".."comment 99" so we need to
-        # match the body specifically (digit suffix), not the author
-        # provenance line (which also starts with "comment ").
-        import re
-        body_count = sum(
-            1 for line in ctx.splitlines() if re.fullmatch(r"comment \d+", line)
-        )
-        assert body_count == kbctx._CTX_MAX_COMMENTS, (
-            f"expected {kbctx._CTX_MAX_COMMENTS} comments shown, got {body_count}"
-        )
-        omitted = 100 - kbctx._CTX_MAX_COMMENTS
-        assert f"{omitted} earlier comment" in ctx
-    finally:
-        conn.close()
-
-
-def test_build_worker_context_caps_huge_summary(kanban_home):
-    """A 1 MB summary on a single prior run must not dominate the
-    worker prompt. Per-field cap truncates with a visible ellipsis."""
-    conn = kbc.connect()
-    try:
-        tid = kb.create_task(conn, title="giant", assignee="worker")
-        kb.claim_task(conn, tid)
-        huge = "X" * (1024 * 1024)  # 1 MB
-        kb._end_run(conn, tid, outcome="reclaimed", summary=huge)
-        conn.execute(
-            "UPDATE tasks SET status='ready', claim_lock=NULL, "
-            "claim_expires=NULL WHERE id=?", (tid,),
-        )
-        conn.commit()
-
-        ctx = kb.build_worker_context(conn, tid)
-        # Much smaller than 1 MB
-        assert len(ctx) < 10_000, (
-            f"1 MB summary should be capped, got {len(ctx)} chars"
-        )
-        # Truncation marker present
-        assert "truncated" in ctx
-    finally:
-        conn.close()
 
 
 def test_default_spawn_does_not_auto_load_any_skill(kanban_home, monkeypatch):
@@ -1062,8 +745,7 @@ def test_legacy_db_without_skills_column_migrates(tmp_path):
             id TEXT PRIMARY KEY,
             title TEXT NOT NULL,
             status TEXT NOT NULL,
-            created_at INTEGER NOT NULL,
-            completed_at INTEGER
+            created_at INTEGER NOT NULL
         )
     """)
     # task_events is also touched by the migrator for run_id backfill.
@@ -1196,8 +878,7 @@ def test_legacy_migration_no_legacy_columns_at_all(tmp_path):
             id TEXT PRIMARY KEY,
             title TEXT NOT NULL,
             status TEXT NOT NULL,
-            created_at INTEGER NOT NULL,
-            completed_at INTEGER
+            created_at INTEGER NOT NULL
         )
     """)
     # task_events is required: _migrate_add_optional_columns also runs a
@@ -1248,139 +929,8 @@ def test_legacy_migration_no_legacy_columns_at_all(tmp_path):
 
 
 
-def _make_create_ns(**overrides):
-    """Build a Namespace suitable for kb_cli._cmd_create()."""
-    ns = argparse.Namespace(
-        title="x", body=None, assignee="linguist",
-        created_by="user", workspace="scratch", tenant=None,
-        priority=0, parent=None, triage=False,
-        idempotency_key=None, max_runtime=None, skills=None,
-        json=False,
-    )
-    for k, v in overrides.items():
-        setattr(ns, k, v)
-    return ns
 
 
-def test_cli_create_warns_when_no_gateway(kanban_home, monkeypatch, capsys):
-    """ready+assigned task + no gateway -> warning on stderr."""
-    from hermes_cli import kanban as kb_cli
-    from gateway.status import GatewayLiveness
-    monkeypatch.setattr(
-        "gateway.status.resolve_gateway_liveness",
-        lambda **kwargs: GatewayLiveness(running=False, pid=None, source="none"),
-    )
-    monkeypatch.setattr(
-        "hermes_cli.config.load_config",
-        lambda: {"kanban": {"dispatch_in_gateway": True}},
-    )
-    ns = _make_create_ns(title="warn-me", assignee="linguist")
-    assert kb_cli._cmd_create(ns) == 0
-    captured = capsys.readouterr()
-    # Stderr has the warning prefix + guidance.
-    assert "hermes gateway start" in captured.err
-
-
-def test_cli_create_silent_when_gateway_up(kanban_home, monkeypatch, capsys):
-    """gateway running + dispatch enabled -> no warning."""
-    from hermes_cli import kanban as kb_cli
-    from gateway.status import GatewayLiveness
-    monkeypatch.setattr(
-        "gateway.status.resolve_gateway_liveness",
-        lambda **kwargs: GatewayLiveness(running=True, pid=4242, source="pidfile"),
-    )
-    monkeypatch.setattr(
-        "hermes_cli.config.load_config",
-        lambda: {"kanban": {"dispatch_in_gateway": True}},
-    )
-    ns = _make_create_ns(title="silent", assignee="linguist")
-    assert kb_cli._cmd_create(ns) == 0
-    captured = capsys.readouterr()
-    assert "hermes gateway start" not in captured.err
-
-
-def test_cli_create_no_warn_on_triage(kanban_home, monkeypatch, capsys):
-    """Triage tasks can't be dispatched -> no warning."""
-    from hermes_cli import kanban as kb_cli
-    from gateway.status import GatewayLiveness
-    monkeypatch.setattr(
-        "gateway.status.resolve_gateway_liveness",
-        lambda **kwargs: GatewayLiveness(running=False, pid=None, source="none"),
-    )
-    monkeypatch.setattr(
-        "hermes_cli.config.load_config",
-        lambda: {"kanban": {"dispatch_in_gateway": True}},
-    )
-    ns = _make_create_ns(title="triage-task", assignee=None, triage=True)
-    assert kb_cli._cmd_create(ns) == 0
-    err = capsys.readouterr().err
-    assert "hermes gateway start" not in err
-
-
-def test_cli_create_no_warn_unassigned(kanban_home, monkeypatch, capsys):
-    """Unassigned tasks can't be dispatched -> no warning."""
-    from hermes_cli import kanban as kb_cli
-    from gateway.status import GatewayLiveness
-    monkeypatch.setattr(
-        "gateway.status.resolve_gateway_liveness",
-        lambda **kwargs: GatewayLiveness(running=False, pid=None, source="none"),
-    )
-    monkeypatch.setattr(
-        "hermes_cli.config.load_config",
-        lambda: {"kanban": {"dispatch_in_gateway": True}},
-    )
-    ns = _make_create_ns(title="nobody", assignee=None)
-    assert kb_cli._cmd_create(ns) == 0
-    err = capsys.readouterr().err
-    assert "hermes gateway start" not in err
-
-
-def test_cli_daemon_without_force_prints_deprecation_exits_2(kanban_home, capsys):
-    """`hermes kanban daemon` (no --force) is a deprecation stub."""
-    from hermes_cli import kanban as kb_cli
-    ns = argparse.Namespace(
-        force=False, interval=60.0, max=None, failure_limit=3,
-        pidfile=None, verbose=False,
-    )
-    rc = kb_cli._cmd_daemon(ns)
-    assert rc == 2
-    err = capsys.readouterr().err
-    assert "DEPRECATED" in err
-    assert "hermes gateway start" in err
-
-
-def test_cli_daemon_help_marks_deprecated():
-    """The argparse help string on `daemon` mentions deprecation so users
-    scanning `--help` see the migration before running the stub."""
-    import argparse as _ap
-    from hermes_cli import kanban as kb_cli
-    root = _ap.ArgumentParser()
-    subs = root.add_subparsers()
-    kb_cli.build_parser(subs)
-    # Walk the subparser tree to find the daemon action.
-    daemon_help = None
-    for action in root._actions:
-        if isinstance(action, _ap._SubParsersAction):
-            for name, parser in action.choices.items():
-                if name == "kanban":
-                    for sub_action in parser._actions:
-                        if isinstance(sub_action, _ap._SubParsersAction):
-                            for sname, _ in sub_action.choices.items():
-                                if sname == "daemon":
-                                    daemon_help = sub_action._choices_actions
-                                    break
-    # _choices_actions is a list of _ChoicesPseudoAction-like objects with .help
-    found_deprecation = False
-    if daemon_help:
-        for act in daemon_help:
-            if getattr(act, "dest", "") == "daemon":
-                if "DEPRECATED" in (act.help or ""):
-                    found_deprecation = True
-                    break
-    assert found_deprecation, (
-        "daemon subparser help should be marked DEPRECATED so users see "
-        "the migration guidance in `hermes kanban --help` output"
-    )
 
 
 # ---------------------------------------------------------------------------

@@ -566,16 +566,6 @@ def _is_dispatcher_owned_worker() -> bool:
         return True
 
 
-def _worker_needs_kanban_tools() -> bool:
-    """A real dispatcher worker must retain its lifecycle tool surface (fork)."""
-    from agent.kanban_ownership import delegated_child_masks_kanban_ownership
-    return bool(
-        os.environ.get("HERMES_KANBAN_TASK")
-        and not delegated_child_masks_kanban_ownership()
-        and _is_dispatcher_owned_worker()
-    )
-
-
 # Legacy toolset names (old _tools-suffixed names -> tool name lists)
 _LEGACY_TOOLSET_MAP = {
     "web_tools": ["web_search", "web_extract"],
@@ -628,7 +618,8 @@ def _select_tool_names(enabled_toolsets: Optional[list[str]], disabled_toolsets:
         enabled = list(enabled_toolsets)
         # Dispatcher-spawned kanban workers always get the lifecycle handoff
         # tools, even when the assignee profile restricts its chat toolsets.
-        if _worker_needs_kanban_tools() and "kanban" not in enabled:
+        if (os.environ.get("HERMES_KANBAN_TASK") and not _is_delegated_child_context()
+                and _is_dispatcher_owned_worker() and "kanban" not in enabled):
             enabled.append("kanban")
         _apply_toolset_selection(tools, enabled, quiet_mode, disable=False)
     else:
@@ -640,10 +631,7 @@ def _select_tool_names(enabled_toolsets: Optional[list[str]], disabled_toolsets:
     # This ensures that even if a composite toolset (like hermes-cli) is enabled, any tools belonging to a
     # disabled toolset are strictly stripped out. See issue #17309.
     if disabled_toolsets:
-        disabled = list(disabled_toolsets)
-        if _worker_needs_kanban_tools():
-            disabled = [name for name in disabled if name != "kanban"]
-        _apply_toolset_selection(tools, disabled, quiet_mode, disable=True)
+        _apply_toolset_selection(tools, disabled_toolsets, quiet_mode, disable=True)
     return tools
 
 

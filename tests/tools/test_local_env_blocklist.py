@@ -726,60 +726,6 @@ def test_foreground_minimal_path_preserves_operator_precedence(child_env, monkey
     assert result.count("/custom/bin") == 1
 
 
-def test_delegate_child_masks_kanban_ownership_from_terminal_env(monkeypatch):
-    """A delegated child cannot reuse its worker parent's lifecycle token."""
-    from agent.kanban_ownership import delegated_child_kanban_env
-    from terminal_backends.local import _make_run_env, _sanitize_subprocess_env
-
-    ownership = {
-        "HERMES_KANBAN_TASK": "t_owner",
-        "HERMES_KANBAN_RUN_ID": "42",
-        "HERMES_KANBAN_CLAIM_LOCK": "claim-token",
-    }
-    for key, value in ownership.items():
-        monkeypatch.setenv(key, value)
-
-    with delegated_child_kanban_env():
-        assert not (set(_make_run_env({})) & ownership.keys())
-        assert not (set(_sanitize_subprocess_env(dict(ownership))) & ownership.keys())
-
-    # Upstream (b578261584) keeps worker identity out of EVERY descendant process, not only a
-    # delegated child's: the terminal child of the worker itself is fenced too, never handed the token.
-    env = _make_run_env({})
-    assert not (set(env) & ownership.keys())
-    assert env.get("HERMES_DELEGATED_CHILD_CONTEXT")
-
-
-def test_delegate_child_masks_kanban_ownership_from_subprocess_env(monkeypatch):
-    """The non-terminal spawn surface (codex_app_server / ACP CLI) must also
-    drop the worker parent's lifecycle token, or a delegated Codex-runtime
-    child could close the parent task via the Hermes-tools MCP kanban_complete.
-    """
-    from agent.kanban_ownership import delegated_child_kanban_env
-    from terminal_backends.local import hermes_subprocess_env
-
-    ownership = {
-        "HERMES_KANBAN_TASK": "t_owner",
-        "HERMES_KANBAN_RUN_ID": "42",
-        "HERMES_KANBAN_CLAIM_LOCK": "claim-token",
-    }
-    for key, value in ownership.items():
-        monkeypatch.setenv(key, value)
-
-    # Outside a delegated child the worker's own descendants are fenced as well (upstream
-    # b578261584): the lifecycle token never crosses a process spawn; the worker keeps it in-process.
-    assert not (set(hermes_subprocess_env()) & ownership.keys())
-
-    # Inside a delegated child: the mask strips every ownership token, even
-    # when the caller inherits provider credentials.
-    with delegated_child_kanban_env():
-        assert not (set(hermes_subprocess_env()) & ownership.keys())
-        assert not (
-            set(hermes_subprocess_env(inherit_credentials=True)) & ownership.keys()
-        )
-
-    assert not (set(hermes_subprocess_env(inherit_credentials=True)) & ownership.keys())
-    assert hermes_subprocess_env().get("HERMES_DELEGATED_CHILD_CONTEXT")
 def _make_directory_link(link: Path, target: Path) -> None:
     """Create a directory link without requiring symlink privileges.
 

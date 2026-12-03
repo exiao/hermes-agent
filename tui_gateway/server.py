@@ -2002,32 +2002,3 @@ for _m in (
     _methods_i18n, _methods_machine, _methods_shared_metrics, _methods_plugin_catalog):
     _m.register(sys.modules[__name__])
 del _m
-
-
-# Keep the fork's factual kanban failure detail on the upstream split notification pipeline. The
-# rebound collector resolves this name from the server namespace, so overriding the formatter here
-# updates TUI/Desktop delivery without duplicating the collector itself.
-_upstream_format_kanban_event_text = _format_kanban_event_text
-
-
-def _format_kanban_event_text(sub: dict, task, ev, board_slug: str) -> Optional[str]:
-    from gateway.kanban_watchers import _failure_detail
-
-    kind = getattr(ev, "kind", "")
-    if kind not in {"gave_up", "crashed", "timed_out"}:
-        return _upstream_format_kanban_event_text(sub, task, ev, board_slug)
-    task_id = sub.get("task_id", "")
-    title = (getattr(task, "title", None) or task_id)[:120]
-    board_tag = f"[{board_slug}] " if board_slug else ""
-    who = getattr(task, "assignee", None) or ""
-    tag = f"@{who} " if who else ""
-    payload = getattr(ev, "payload", None) or {}
-    head = f"{board_tag}{tag}Kanban {task_id}"
-    if kind == "gave_up":
-        return (
-            f"✖ {head} gave up after repeated spawn failures — {title}"
-            f"{_failure_detail(payload, terminal=True)}"
-        )
-    if kind == "crashed":
-        return f"✖ {head} worker crashed (pid gone) — {title}{_failure_detail(payload)}"
-    return f"⏱ {head} timed out — {title}{_failure_detail(payload)}"

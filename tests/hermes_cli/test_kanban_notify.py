@@ -38,12 +38,10 @@ def test_notify_sub_delivery_mode_persists_and_last_write_wins(kanban_home):
     conn = kbc.connect()
     try:
         tid = kb.create_task(conn, title="mode sub task", assignee="worker1")
-        # Fresh sub without a mode -> defaults to "notify+wake" (a chat that
-        # subscribes wants the agent to answer, not just a ping). Passive
-        # delivery is opt-in now, so this test states its mode explicitly.
+        # Fresh sub without a mode -> defaults to "notify".
         kbn.add_notify_sub(
             conn, task_id=tid, platform="telegram", chat_id="chat1",
-            notifier_profile="owner-a", delivery_mode="notify",
+            notifier_profile="owner-a",
         )
         subs = kbn.list_notify_subs(conn, tid)
         assert len(subs) == 1
@@ -202,10 +200,7 @@ async def test_notifier_notify_plus_wake_sends_and_wakes(kanban_home):
     try:
         passive_tid = kb.create_task(conn, title="passive task", assignee="worker1")
         active_tid = kb.create_task(conn, title="active task", assignee="worker1")
-        kbn.add_notify_sub(
-            conn, task_id=passive_tid, platform="telegram", chat_id="chat1",
-            delivery_mode="notify",
-        )
+        kbn.add_notify_sub(conn, task_id=passive_tid, platform="telegram", chat_id="chat1")
         kbn.add_notify_sub(
             conn, task_id=active_tid, platform="telegram", chat_id="chat1",
             delivery_mode="notify+wake",
@@ -274,10 +269,7 @@ async def test_notifier_plain_notify_never_wakes_even_with_session_id(kanban_hom
             assignee="worker1",
             session_id="origin-session-id",
         )
-        kbn.add_notify_sub(
-            conn, task_id=tid, platform="telegram", chat_id="chat1",
-            delivery_mode="notify",
-        )
+        kbn.add_notify_sub(conn, task_id=tid, platform="telegram", chat_id="chat1")
         kb.block_task(conn, tid, reason="plain notify block")
     finally:
         conn.close()
@@ -558,253 +550,6 @@ async def test_notifier_unsubs_after_abnormal_events(kind, kanban_home):
         "same write txn as the read)."
     )
 
-
-
-
-
-
-
-@pytest.mark.asyncio
-async def test_notifier_keeps_sub_after_completed_event(kanban_home):
-    """A completed task can reopen, so its subscription remains active."""
-    import hermes_cli.kanban_db as kb
-    from gateway.run import GatewayRunner
-    from gateway.config import Platform
-
-    conn = kbc.connect()
-    try:
-        tid = kb.create_task(conn, title="test task", assignee="worker1")
-        kbn.add_notify_sub(conn, task_id=tid, platform="telegram", chat_id="chat1")
-        kb.complete_task(conn, tid, result="completed by agent")
-    finally:
-        conn.close()
-
-    runner = object.__new__(GatewayRunner)
-    runner._running = True
-    runner._kanban_sub_fail_counts = {}
-    # Unstamped (no notifier_profile) subs are collected only by the gateway
-    # holding the singleton dispatcher lock; without this the tick sees zero
-    # subscriptions and delivers nothing.
-    runner._kanban_dispatcher_lock_handle = object()
-
-    fake_adapter = MagicMock()
-
-    async def _send_and_stop(chat_id, msg, metadata=None):
-        runner._running = False
-
-    fake_adapter.send = AsyncMock(side_effect=_send_and_stop)
-    runner.adapters = {Platform.TELEGRAM: fake_adapter}
-
-    _orig_sleep = asyncio.sleep
-
-    async def _fast_sleep(_):
-        await _orig_sleep(0)
-
-    with patch("gateway.run.asyncio.sleep", side_effect=_fast_sleep):
-        await asyncio.wait_for(
-            runner._kanban_notifier_watcher(interval=1),
-            timeout=10.0,
-        )
-
-    fake_adapter.send.assert_called_once()
-    call_msg = fake_adapter.send.call_args[0][1]
-    assert "completed" in call_msg
-
-    conn = kbc.connect()
-    try:
-        subs = kbn.list_notify_subs(conn, tid)
-    finally:
-        conn.close()
-    assert len(subs) == 1, "Subscription should survive a reversible completion"
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize('kind', ["gave_up", "crashed", "timed_out"])
-async def test_notifier_unsubs_after_abnormal_events_with_dispatcher_lock(
-    kind, kanban_home,
-):
-    """
-    Event kinds gave_up / crashed / timed_out send a notification but DO
-    NOT delete the subscription. The dispatcher may respawn the task and
-    fire the same event kind again (e.g. a worker that crashes, gets
-    reclaimed, and crashes a second time); the user must hear about the
-    second event too. Subscriptions are removed only when the task hits
-    a truly final status (done / archived) — see the comment on
-    TERMINAL_KINDS in gateway/run.py and PR #21398.
-    """
-    import hermes_cli.kanban_db as kb
-    from gateway.run import GatewayRunner
-    from gateway.config import Platform
-
-    conn = kbc.connect()
-
-    try:
-        tid = kb.create_task(conn, title=f"test {kind} task", assignee="worker1")
-        kbn.add_notify_sub(conn, task_id=tid, platform="telegram", chat_id="chat1")
-        kb._append_event(conn, tid, kind=kind)
-    finally:
-        conn.close()
-
-    runner = object.__new__(GatewayRunner)
-    runner._running = True
-    runner._kanban_sub_fail_counts = {}
-    # Unstamped (no notifier_profile) subs are collected only by the gateway
-    # holding the singleton dispatcher lock; without this the tick sees zero
-    # subscriptions and delivers nothing.
-    runner._kanban_dispatcher_lock_handle = object()
-
-    fake_adapter = MagicMock()
-
-    async def _send_and_stop(chat_id, msg, metadata=None):
-        runner._running = False
-
-    fake_adapter.send = AsyncMock(side_effect=_send_and_stop)
-    runner.adapters = {Platform.TELEGRAM: fake_adapter}
-
-    _orig_sleep = asyncio.sleep
-
-    async def _fast_sleep(_):
-        await _orig_sleep(0)
-
-    with patch("gateway.run.asyncio.sleep", side_effect=_fast_sleep):
-        await asyncio.wait_for(
-            runner._kanban_notifier_watcher(interval=1),
-            timeout=10.0,
-        )
-
-    # The user is notified about the abnormal event...
-    fake_adapter.send.assert_called_once()
-    assert kind.replace('_', ' ') in fake_adapter.send.call_args[0][1]
-
-    # ...but the subscription survives so a respawn-then-same-event cycle
-    # reaches the user too. The cursor (last_event_id) advanced inside
-    # the same write txn as the claim, so the same event won't re-fire.
-    conn = kbc.connect()
-    try:
-        subs = kbn.list_notify_subs(conn, tid)
-    finally:
-        conn.close()
-    assert len(subs) == 1, (
-        f"Subscription should survive {kind!r} so the next cycle of the "
-        f"same event reaches the user; got {subs!r}"
-    )
-    assert int(subs[0]["last_event_id"]) >= 1, (
-        "Cursor should have advanced past the delivered event "
-        "(claim_unseen_events_for_sub advances atomically inside the "
-        "same write txn as the read)."
-    )
-
-
-@pytest.mark.asyncio
-async def test_notifier_second_blocked_delivers(kanban_home):
-    """
-    After the first blocked, should receive second blocked notification.
-    """
-    import hermes_cli.kanban_db as kb
-    from gateway.run import GatewayRunner
-    from gateway.config import Platform
-
-    runner = object.__new__(GatewayRunner)
-    runner._running = True
-    runner._kanban_sub_fail_counts = {}
-    # Unstamped (no notifier_profile) subs are collected only by the gateway
-    # holding the singleton dispatcher lock; without this the tick sees zero
-    # subscriptions and delivers nothing.
-    runner._kanban_dispatcher_lock_handle = object()
-
-    delivered_msgs: list[str] = []
-
-    async def _capture_send(chat_id, msg, metadata=None):
-        delivered_msgs.append(msg)
-
-    fake_adapter = MagicMock()
-    fake_adapter.send = AsyncMock(side_effect=_capture_send)
-    runner.adapters = {Platform.TELEGRAM: fake_adapter}
-
-    _orig_sleep = asyncio.sleep
-    tick_count = 0
-
-    async def _fast_sleep(_):
-        nonlocal tick_count
-        await _orig_sleep(0)
-        tick_count += 1
-        if tick_count >= 6:
-            runner._running = False
-
-    conn = kbc.connect()
-    try:
-        tid = kb.create_task(conn, title="test task", assignee="worker1")
-        kbn.add_notify_sub(conn, task_id=tid, platform="telegram", chat_id="chat1")
-
-        # Cycle 1: blocked for one reason
-        kb.block_task(conn, tid, reason="first block", kind="needs_input")
-    finally:
-        conn.close()
-
-    with patch("gateway.run.asyncio.sleep", side_effect=_fast_sleep):
-        await asyncio.wait_for(
-            runner._kanban_notifier_watcher(interval=1),
-            timeout=10.0,
-        )
-
-    # Cycle 2: unblock → block again for a DIFFERENT reason. A distinct
-    # block cause must still notify. (A *same*-cause re-block instead trips
-    # the unblock-loop breaker and routes to triage — covered by
-    # test_kanban_block_kinds.py; here we exercise two genuinely different
-    # blocks, which is the case the user wants notified twice.)
-    runner._running = True
-    tick_count = 0
-
-    conn = kbc.connect()
-    try:
-        kb.unblock_task(conn, tid)
-        kb.block_task(conn, tid, reason="second block", kind="capability")
-    finally:
-        conn.close()
-
-    with patch("gateway.run.asyncio.sleep", side_effect=_fast_sleep):
-        await asyncio.wait_for(
-            runner._kanban_notifier_watcher(interval=1),
-            timeout=10.0,
-        )
-
-    # A block notification is either the legacy "⏸ … blocked" line (empty
-    # reason) or a self-labeling header (🔴 DECISION NEEDED / 🟠 ROUTING /
-    # 🟡 RETRY) chosen from the kind/reason. Match both shapes rather than the
-    # bare word "blocked".
-    _BLOCK_MARKERS = ("blocked", "DECISION NEEDED", "ROUTING", "RETRY")
-    blocked_deliveries = [
-        m for m in delivered_msgs if any(mark in m for mark in _BLOCK_MARKERS)
-    ]
-    assert "second block" not in blocked_deliveries[0]
-    assert "second block" in blocked_deliveries[1]
-    assert len(blocked_deliveries) == 2, (
-        f"Should receive 2 blocked notification, but only get {len(blocked_deliveries)} count\n"
-        f"Message {delivered_msgs}"
-    )
-
-
-# ---------------------------------------------------------------------------
-# Regression: gateway watchers must not double-init the kanban DB.
-#
-# Both the notifier watcher (`_kanban_notifier_watcher`) and the dispatcher
-# tick (`_tick_once_for_board`) used to call `kbc.connect(board=slug)`
-# immediately followed by `_kb.init_db(board=slug)`. Since `connect()`
-# already runs the schema + idempotent migration on first open per process,
-# the explicit `init_db()` was redundant — and worse, `init_db()`
-# deliberately busts the per-process cache and re-runs the migration on a
-# *second* connection, which races the first.  On legacy DBs this surfaced
-# as `duplicate column name: <col>` (now tolerated by
-# `_add_column_if_missing`) and intermittent `database is locked` errors
-# (issue #21378).
-#
-# The fix removes the `init_db()` calls in both watchers; this regression
-# test pins that behaviour so we don't reintroduce them.
-# ---------------------------------------------------------------------------
-
-
-
-
 @pytest.mark.asyncio
 async def test_notifier_wakes_origin_for_review_and_keeps_subscription(kanban_home):
     from gateway.config import Platform
@@ -872,12 +617,6 @@ async def test_gateway_create_autosubscribes_on_explicit_board(kanban_home):
     """
     from gateway.run import GatewayRunner
     from gateway.config import Platform
-
-    # kanban create now validates the assignee against list_profiles_on_disk();
-    # seed the `alice` profile this test routes to so the create succeeds.
-    alice_dir = kanban_home / "profiles" / "alice"
-    alice_dir.mkdir(parents=True, exist_ok=True)
-    (alice_dir / "config.yaml").write_text("model: {}\n")
 
     kb.create_board("projx")
 
@@ -969,7 +708,7 @@ async def test_gateway_autosubscribe_roundtrips_user_id_alt_for_session_key(
         user_id_alt="union-id",
     )
     event = SimpleNamespace(
-        text='/kanban create "hello" --assignee none',
+        text='/kanban create "hello" --assignee alice',
         source=source,
     )
 

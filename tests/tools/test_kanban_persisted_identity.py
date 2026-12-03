@@ -22,10 +22,6 @@ def board_env(tmp_path, monkeypatch):
     root = tmp_path / "hroot"
     for name in ("alpha", "beta"):
         (root / "profiles" / name).mkdir(parents=True)
-    # Fork: kanban_create validates the assignee against on-disk profiles, so the child
-    # assignee these tests file to must be a real profile lane.
-    (root / "profiles" / "peer").mkdir(parents=True)
-    (root / "profiles" / "peer" / "config.yaml").write_text("model: {}\n")
     monkeypatch.setenv("HERMES_HOME", str(root))
     for var in ("HERMES_PROFILE", "HERMES_PROFILE_NAME", "HERMES_SESSION_ID", "HERMES_KANBAN_DB",
                 "HERMES_KANBAN_HOME", "HERMES_KANBAN_BOARD", "HERMES_KANBAN_WORKSPACES_ROOT"):

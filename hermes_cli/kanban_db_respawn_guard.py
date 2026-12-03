@@ -23,16 +23,6 @@ from typing import Optional
 # stem also matched ordinary English words like "author"/"authored"/
 # "authoring"/"authoritative" in worker progress prose, parking a healthy card
 # forever (#117009).
-def _lane_name(name: Any) -> Optional[str]:
-    """Fork: canonical lane id for the own-PR-comment check, safe when ``hermes_cli.profiles`` cannot be
-    imported (dispatch must still run; upstream's dispatch path does not need it). Falls back to the
-    same lowercase rule ``normalize_profile_name`` applies."""
-    try:
-        return _kb._canonical_assignee(name)
-    except (ImportError, ValueError):
-        return str(name).strip().lower() or None
-
-
 _RESPAWN_BLOCKER_RE = re.compile(
     r"\b(quota|rate[\s_\-]?limit|429|403|"
     r"auth|authenticat(?:e|es|ed|ing|ion)|authoriz(?:e|es|ed|ing|ation)|"
@@ -80,7 +70,7 @@ def check_respawn_guard(
     passes own those.
     """
     row = conn.execute(
-        "SELECT assignee, last_failure_error FROM tasks WHERE id = ?",
+        "SELECT last_failure_error FROM tasks WHERE id = ?",
         (task_id,),
     ).fetchone()
     if row is None:
@@ -158,75 +148,16 @@ def check_respawn_guard(
     #    now work on THAT PR — a closer or the implementer finishing it, not a
     #    duplicate implementation (#111910). A crash/reclaim is not a handoff,
     #    so the worker that opened the PR is still not re-spawned against it.
-    pr_cutoff = now - _RESPAWN_GUARD_PR_WINDOW
-    # Fork: a pr-babysitter card already targets an existing PR. Its progress comments
-    # necessarily contain that URL, so treating it as evidence that the card
-    # opened a duplicate permanently prevents blocked babysitters from resuming.
-    if row["assignee"] != "pr-babysitter":
-        own_lane = {
-            _lane_name(candidate)
-            for candidate in [row["assignee"]]
-            + [r["profile"] for r in conn.execute(
-                "SELECT DISTINCT profile FROM task_runs "
-                "WHERE task_id = ? AND profile IS NOT NULL", (task_id,)
-            ).fetchall()]
-            if candidate and str(candidate).strip()
-        }
-        # Assignment history keeps task-owned PR comments guarded after an
-        # unassign, even when this card has never recorded a worker run.
-        assignment_from = {}
-        last_assignee = None
-        for assignment in conn.execute(
-            "SELECT id, payload FROM task_events WHERE task_id = ? AND kind = 'assigned' ORDER BY id",
-            (task_id,),
-        ).fetchall():
-            payload = _kb._json_dict(assignment["payload"])
-            prior_assignee = payload.get("from") or last_assignee
-            assignment_from[assignment["id"]] = prior_assignee
-            last_assignee = payload.get("assignee") or prior_assignee
-            for candidate in (payload.get("from"), payload.get("assignee")):
-                if candidate and str(candidate).strip():
-                    own_lane.add(_lane_name(candidate))
-
-        def _own_pr_comment(comment) -> bool:
-            body = _kb._lossy_text(comment["body"])
-            if not (body and _RESPAWN_GUARD_PR_URL_RE.search(body)):
-                return False
-            author = comment["author"]
-            author = _lane_name(author) if author and str(author).strip() else None
-            return author == "worker" or (bool(own_lane) and author in own_lane)
-
-        pr_times = [t for t, c in _rows_since(conn, "task_comments", task_id, pr_cutoff, cols=", author, body",
-                                              unreadable=now)  # duplicate-PR risk: fail closed
-                    if _own_pr_comment(c)]
-        if pr_times:
-            requeued_after = False
-            # Strictly after: a same-second tie stays guarded (fail closed).
-            for _, event in _rows_since(
-                    conn, "task_events", task_id, max(pr_times),
-                    "AND kind IN ('status', 'unblocked', 'promoted_manual', 'reclaimed', 'assigned', "
-                    "'changes_requested', 'review_reopened')", cols=", id, kind, payload", strict=True):
-                if event["kind"] in {"assigned", "changes_requested", "review_reopened"}:
-                    if _is_handoff_event(
-                        event["kind"], event["payload"],
-                        previous_assignee=assignment_from.get(event["id"]),
-                    ):
-                        requeued_after = True
-                        break
-                    continue
-                if event["kind"] in {"unblocked", "promoted_manual"}:
-                    requeued_after = True
-                    break
-                payload = _kb._json_dict(event["payload"])
-                if event["kind"] == "reclaimed":
-                    if payload.get("manual") is True:
-                        requeued_after = True
-                        break
-                elif payload.get("reason") != "parent_reopened":
-                    requeued_after = True
-                    break
-            if not requeued_after:
-                return "active_pr"
+    pr_times = [t for t, c in _rows_since(conn, "task_comments", task_id, now - _RESPAWN_GUARD_PR_WINDOW,
+                                          cols=", body", unreadable=now)  # duplicate-PR risk: fail closed
+                if _RESPAWN_GUARD_PR_URL_RE.search(_kb._lossy_text(c["body"]) or "")]
+    if pr_times:
+        # Strictly after: a same-second tie stays guarded (fail closed).
+        if any(_is_handoff_event(e["kind"], e["payload"]) for _, e in _rows_since(
+                conn, "task_events", task_id, max(pr_times),
+                "AND kind IN ('assigned', 'changes_requested', 'review_reopened')", cols=", kind, payload", strict=True)):
+            return None
+        return "active_pr"
 
     return None
 
@@ -268,24 +199,20 @@ def _rows_since(conn: sqlite3.Connection, table: str, task_id: str, since: int, 
             yield t, row
 
 
-def _is_handoff_event(
-    kind: str, payload: Optional[str], *, previous_assignee: Optional[str] = None,
-) -> bool:
+def _is_handoff_event(kind: str, payload: Optional[str]) -> bool:
     """Only an ``assigned`` event that moves the card to a DIFFERENT profile is
     a handoff. A no-op re-assign (dev→dev via CLI/dashboard/``reassign
     --reclaim``), an unassign, or the dispatcher's own
     ``kanban.default_assignee`` write would otherwise lift ``active_pr`` for
     the very implementer that opened the PR. Events without ``from`` (written
-    before it was recorded) are not trusted as handoffs — fail closed. A temporary
-    unassign retains the last owner, so restoring that owner is not a handoff."""
+    before it was recorded) are not trusted as handoffs — fail closed."""
     if kind != "assigned":
         return True
     data = _kb._json_or(payload, {})
     if not isinstance(data, dict) or data.get("source") == "kanban.default_assignee":
         return False
     to = data.get("assignee")
-    prior = data.get("from") or previous_assignee
-    return bool(to) and "from" in data and prior is not None and prior != to
+    return bool(to) and "from" in data and data["from"] != to
 
 
 from hermes_cli import kanban_db as _kb

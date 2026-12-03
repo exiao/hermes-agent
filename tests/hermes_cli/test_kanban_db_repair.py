@@ -284,3 +284,4 @@ def test_cli_repair_json_shape(cli_home, capsys):
     assert payload["backup_path"]
     assert Path(payload["backup_path"]).exists()
 
+

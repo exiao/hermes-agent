@@ -394,8 +394,7 @@ _SPECS = [
         _arg("--chat-type", choices=("dm", "group", "channel", "thread"),
              help="Originating source chat_type, recorded so the active-wake delivery "
                   "modes resolve the operator's real session. Omit to leave an "
-                  "existing sub unchanged; fresh route-less subs stay "
-                  "passive until routing data is supplied (new subs default to 'dm')."),
+                  "existing sub unchanged (new subs default to 'dm')."),
         _arg("--parent-chat-id",
              help="Parent channel ID for a thread or forum post, used for multiplex profile routing."),
         _arg("--guild-id",
@@ -405,18 +404,11 @@ _SPECS = [
         # choices: single source of truth shared with the DB/watcher enum.
         _arg("--delivery-mode", choices=kbn._NOTIFY_DELIVERY_MODES,
              help="How the kanban-notifier reacts to terminal events for this "
-                  "subscription: 'notify' (passive message only), "
+                  "subscription: 'notify' (passive message only; default), "
                   "'notify+wake' (message AND wake the destination gateway agent so "
-                  "it reads the full board context and replies in its own voice; "
-                  "the default), or "
+                  "it reads the full board context and replies in its own voice), or "
                   "'wake' (wake the agent only, no passive message). Omit to leave an "
-                  "existing subscription's mode unchanged."),
-        _arg("--agent-owned-blockers", action="store_true",
-             help="Opt this subscription into coordinator-only wakes for explicitly "
-                  "coordinator-owned blockers; other events keep their delivery mode"),
-        _arg("--coordinator-profile",
-             help="Agent profile that owns opted-in coordinator blockers; defaults to "
-                  "the subscription's notifier profile"),
+                  "existing subscription's mode unchanged (new subs default to 'notify')."),
     ], help="Subscribe a gateway source to a task's terminal events (used by /kanban subscribe in the gateway adapter)"),
     _cmd("notify-list", [_arg("task_id", nargs="?"), _json_flag()],
          help="List notification subscriptions (optionally for a single task)"),

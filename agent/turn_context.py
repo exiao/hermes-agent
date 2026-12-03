@@ -1264,11 +1264,9 @@ def _sync_compressor_runtime(agent: Any) -> None:
             found, stored = durable_read(
                 "get_compression_ineffective_count", "compression ineffective count", int, 0,
             )
-            if not found:
-                compressor._ineffective_count_persist_failed = True
-            elif not stored and not durable_write(
+            if not found or (not stored and not durable_write(
                 "set_compression_ineffective_count", "compression ineffective count", ineffective_count,
-            ):
+            )):
                 compressor._ineffective_count_persist_failed = True
     if cooldown_deadline > time.monotonic():
         compressor._summary_failure_cooldown_until = cooldown_deadline

@@ -32,37 +32,7 @@ from hermes_cli.kanban_boards import _dispatch_boards
 from hermes_cli.kanban_ops import (
     _cmd_daemon, _kanban_config, _cmd_dispatch, _cmd_gc, _cmd_repair, _cmd_tail, _cmd_watch,
 )
-from hermes_cli.kanban_parser import build_parser as _build_parser  # re-exported below
-
-
-def build_parser(parent_subparsers: argparse._SubParsersAction) -> argparse.ArgumentParser:
-    """Build the upstream parser, retaining ``--dedupe-key`` as the public name.
-
-    ``--idempotency-key`` remains a permanent alias for scripts already using
-    it; both spellings populate ``args.dedupe_key``.
-    """
-    parser = _build_parser(parent_subparsers)
-    command_action = next(
-        (a for a in parser._actions if isinstance(a, argparse._SubParsersAction)), None)
-    if command_action is None:
-        return parser
-    for command in ("create", "swarm"):
-        subparser = command_action.choices.get(command)
-        if subparser is None:
-            continue
-        action = next(
-            (a for a in subparser._actions if "--idempotency-key" in a.option_strings), None)
-        if action is None:
-            continue
-        action.option_strings.insert(0, "--dedupe-key")
-        action.dest = "dedupe_key"
-        subparser._option_string_actions["--dedupe-key"] = action
-    list_parser = command_action.choices.get("list")
-    if list_parser is not None and "--idempotency-key" not in list_parser._option_string_actions:
-        list_parser.add_argument(
-            "--idempotency-key", metavar="KEY",
-            help="Restrict to tasks with this exact internal idempotency key")
-    return parser
+from hermes_cli.kanban_parser import build_parser
 
 
 # --- Flag parsing helpers ---
@@ -272,13 +242,6 @@ def _stripped_or_none(value: Optional[str]) -> Optional[str]:
     return None if value is None else (value.strip() or None)
 
 
-def _task_to_list_dict(task: kb.Task) -> dict:
-    result = _task_to_dict(task)
-    result["idempotency_key"] = task.idempotency_key
-    result["last_heartbeat_at"] = task.last_heartbeat_at
-    return result
-
-
 def _ok_or_err(ok, fail: str, done: str) -> int:
     """Single-mutation handlers: print ``done`` (rc 0) or ``fail`` to stderr (rc 1)."""
     if not ok:
@@ -397,9 +360,6 @@ def _cmd_create(args: argparse.Namespace) -> int:
     if max_retries is not None and max_retries < 1:
         return _err(f"kanban: --max-retries must be >= 1 (got {max_retries}); "
                     "use 1 to trip on the first failure.", 2)
-    assignee_error = kb.validate_assignee(args.assignee)
-    if assignee_error:
-        return _err(f"kanban: {assignee_error}", 2)
     with kbc.connect_closing() as conn:
         task_id = kb.create_task(
             conn, title=args.title, body=body, assignee=args.assignee,
@@ -407,8 +367,7 @@ def _cmd_create(args: argparse.Namespace) -> int:
             workspace_kind=ws_kind, workspace_path=ws_path, branch_name=branch_name,
             project_id=getattr(args, "project", None), tenant=args.tenant, priority=args.priority,
             parents=tuple(args.parent or ()), triage=bool(getattr(args, "triage", False)),
-            idempotency_key=(getattr(args, "dedupe_key", None)
-                             or getattr(args, "idempotency_key", None)),
+            idempotency_key=getattr(args, "idempotency_key", None),
             max_runtime_seconds=max_runtime, skills=getattr(args, "skills", None) or None,
             max_retries=max_retries, model_override=getattr(args, "model_override", None),
             provider_override=getattr(args, "provider_override", None),
@@ -445,8 +404,7 @@ def _cmd_swarm(args: argparse.Namespace) -> int:
             conn, goal=args.goal, workers=workers, verifier_assignee=args.verifier,
             synthesizer_assignee=args.synthesizer, tenant=args.tenant,
             created_by=args.created_by or _profile_author(), priority=args.priority,
-            idempotency_key=(getattr(args, "dedupe_key", None)
-                             or getattr(args, "idempotency_key", None)),
+            idempotency_key=getattr(args, "idempotency_key", None),
         )
     if getattr(args, "json", False):
         _print_json(created.as_dict())
@@ -467,11 +425,10 @@ def _cmd_list(args: argparse.Namespace) -> int:
         kb.recompute_ready(conn)
         tasks = kb.list_tasks(
             conn, assignee=assignee, status=args.status, tenant=args.tenant, session_id=args.session,
-            idempotency_key=getattr(args, "idempotency_key", None),
             include_archived=args.archived, order_by=getattr(args, "sort", None),
             workflow_template_id=args.workflow_template_id, current_step_key=args.current_step_key,
         )
-    if _json_out(args, [_task_to_list_dict(t) for t in tasks]):
+    if _json_out(args, [_task_to_dict(t) for t in tasks]):
         return 0
     # Passive discoverability: only multi-board users see which board this is.
     try:
@@ -784,7 +741,7 @@ def _cmd_claim(args: argparse.Namespace) -> int:
                 return _err(f"no such task: {args.task_id}")
             return _err(f"cannot claim {args.task_id}: status={existing.status} "
                         f"lock={existing.claim_lock or '(none)'}")
-        workspace = kbw.resolve_workspace(task, conn=conn)
+        workspace = kbw.resolve_workspace(task)
         kbw.set_workspace_path(conn, task.id, str(workspace))
     print(f"Claimed {task.id}\nWorkspace: {workspace}")
     return 0

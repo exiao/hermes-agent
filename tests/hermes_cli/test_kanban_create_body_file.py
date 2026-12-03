@@ -28,11 +28,6 @@ def kanban_home(tmp_path, monkeypatch):
     monkeypatch.setenv("HERMES_HOME", str(home))
     monkeypatch.setenv("HERMES_KANBAN_HOME", str(home))
     monkeypatch.setattr(Path, "home", lambda: tmp_path)
-    # `kanban create` validates --assignee against list_profiles_on_disk(),
-    # so the assignee these tests use must exist as a profile.
-    pdir = home / "profiles" / "baxter"
-    pdir.mkdir(parents=True)
-    (pdir / "config.yaml").write_text("model: {}\n")
     kb.init_db()
     return home
 

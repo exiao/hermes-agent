@@ -22,7 +22,7 @@ if TYPE_CHECKING:
 
 
 # Notifier reaction to a terminal event: "notify" = passive adapter.send only
-# (TUI default); "notify+wake" = send AND wake the destination agent; "wake" = wake only.
+# (default); "notify+wake" = send AND wake the destination agent; "wake" = wake only.
 _NOTIFY_DELIVERY_MODES = ("notify", "notify+wake", "wake")
 
 _SCALAR_TYPES = (str, int, float, bool)
@@ -86,38 +86,16 @@ def add_notify_sub(
     omitting it would key the wake into a different session. ``None`` keeps an
     existing row's value. ``delivery_mode``: ``None`` leaves an existing row
     untouched, an explicit valid value is last-write-wins, unknown falls back
-    to the platform default below. ``delivery_metadata`` merges supplied
-    routing anchors into an existing row. New subs start caught up
-    (``last_event_id`` = ``MAX(task_events.id)``) so the notifier never
-    replays history at boot.
-
-    ``platform`` is normalized to a trimmed lowercase name. Adapters already
-    persist it that way, and the notifier lowercases before resolving, so a
-    caller passing ``"Slack"`` used to insert a SECOND logical row under a
-    different primary key and every terminal event was delivered twice.
-    Normalizing at this layer fixes the whole class, including legacy rows a
-    re-subscribe now matches instead of duplicating.
+    to ``"notify"``. ``delivery_metadata`` merges supplied routing anchors
+    into an existing row so re-subscribing never discards them. New subs start
+    caught up (``last_event_id`` =
+    ``MAX(task_events.id)``) so the notifier never replays history at boot.
     """
-    platform = (platform or "").strip().lower()
     valid_mode = delivery_mode if delivery_mode in _NOTIFY_DELIVERY_MODES else None
-    # A chat that files a card wants to hear back from the AGENT, not just
-    # a one-line ping — passive 'notify' sends a message and runs no turn,
-    # so the card completes and the conversation stays dead. Every path
-    # that already knew better (the kanban_create tool, /kanban create)
-    # was passing 'notify+wake' explicitly; the paths that forgot
-    # (hermes kanban notify-subscribe, the dashboard home-subscribe route)
-    # inherited passive delivery by accident. Measured 2026-09-05: 1,103
-    # of 1,123 live subscriptions were passive. Defaulting here fixes the
-    # whole class instead of one caller.
-    #
-    # 'tui' is the exception and keeps passive delivery: the TUI poller
-    # (tui_gateway/server.py) posts the completion into the running
-    # session itself and has no wake path to drive.
-    #
     # api_server is stateless: the adapter has no send(), the wake self-post IS
     # the delivery. A plain 'notify' default would leave those subs with no
     # delivery mechanism at all. Explicit modes still win.
-    insert_mode = valid_mode or ("notify" if platform == "tui" else "notify+wake")
+    insert_mode = valid_mode or ("notify+wake" if platform == "api_server" else "notify")
     key = _sub_key(task_id, platform, chat_id, thread_id)
     with _kb.write_txn(conn):
         existing = conn.execute(
@@ -147,8 +125,8 @@ def add_notify_sub(
                 insert_mode, metadata_json, int(time.time()), task_id,
             ),
         )
-        # chat_type / delivery_mode are last-write-wins. Delivery metadata
-        # merges so enabling a routing opt-in cannot erase platform context.
+        # chat_type / delivery_mode are last-write-wins; delivery metadata
+        # preserves existing routing fields while supplied fields overwrite them.
         # user_id, user_id_alt and notifier_profile only self-heal legacy rows lacking one.
         for column, value, fill_only in (
             ("chat_type", chat_type, False),
@@ -165,40 +143,6 @@ def add_notify_sub(
                 f"UPDATE kanban_notify_subs SET {column} = ? " + _SUB_KEY_WHERE + guard,
                 (value, *key),
             )
-
-
-def subscribe_from_cli(conn: sqlite3.Connection, args: Any, *, notifier_profile: str) -> None:
-    """Persist CLI routing options without losing the subscription's platform metadata."""
-    from hermes_cli.profiles import normalize_profile_name, validate_profile_name
-
-    platform = args.platform.strip().lower()
-    metadata: dict[str, Any] = {
-        key: value
-        for key, value in (
-            ("parent_chat_id", getattr(args, "parent_chat_id", None)),
-            ("guild_id", getattr(args, "guild_id", None)),
-        )
-        if value
-    }
-    if getattr(args, "agent_owned_blockers", False):
-        metadata["agent_owned_blockers"] = True
-    coordinator = getattr(args, "coordinator_profile", None)
-    if coordinator is not None:
-        coordinator = normalize_profile_name(coordinator)
-        validate_profile_name(coordinator)
-        metadata["coordinator_profile"] = coordinator
-    user_id_alt = getattr(args, "user_id_alt", None)
-    delivery_mode = resolve_cli_delivery_mode(
-        conn, task_id=args.task_id, platform=platform, chat_id=args.chat_id,
-        thread_id=args.thread_id, chat_type=args.chat_type, user_id=args.user_id,
-        user_id_alt=user_id_alt, explicit_mode=getattr(args, "delivery_mode", None),
-    )
-    add_notify_sub(
-        conn, task_id=args.task_id, platform=platform, chat_id=args.chat_id,
-        thread_id=args.thread_id, chat_type=args.chat_type, user_id=args.user_id,
-        user_id_alt=user_id_alt, notifier_profile=notifier_profile,
-        delivery_mode=delivery_mode, delivery_metadata=metadata or None,
-    )
 
 
 def _notify_profile_filter(
@@ -320,15 +264,6 @@ def remove_notify_sub(
     chat_id: str,
     thread_id: Optional[str] = None,
 ) -> bool:
-    """Delete one subscription; returns whether a row was removed.
-
-    ``platform`` is normalized the same way ``add_notify_sub`` normalizes it,
-    so ``notify-unsubscribe --platform Slack`` removes the row that
-    ``notify-subscribe --platform Slack`` created. Without this the delete is
-    case-sensitive against an already-lowercased row, reports "no such
-    subscription", and leaves it active.
-    """
-    platform = (platform or "").strip().lower()
     with _kb.write_txn(conn):
         cur = conn.execute(
             "DELETE FROM kanban_notify_subs " + _SUB_KEY_WHERE,
@@ -523,76 +458,6 @@ def rewind_notify_cursor(
     with _kb.write_txn(conn):
         cur = _cas_cursor(conn, _sub_key(task_id, platform, chat_id, thread_id), old_cursor, claimed_cursor)
     return cur.rowcount > 0
-
-
-def resolve_cli_delivery_mode(
-    conn,
-    *,
-    task_id: str,
-    platform: str,
-    chat_id: str,
-    thread_id: str | None,
-    chat_type: str | None,
-    user_id: str | None,
-    user_id_alt: str | None,
-    explicit_mode: str | None,
-) -> str | None:
-    """Delivery mode for a `hermes kanban notify-subscribe` row.
-
-    ``None`` means "leave it to add_notify_sub" — either the caller was
-    explicit, or the row already exists and must keep its mode.
-
-    A wake replays the subscription as a synthetic session, so it is only safe
-    when the stored fields can rebuild the ORIGINATING session key. When they
-    cannot, the notifier falls back to a DM-shaped key and the wake runs an
-    autonomous turn in a fresh, context-free session. Such rows stay passive.
-
-    Slack is the standing exception at EVERY chat type: ``build_session_key``
-    folds a workspace ``scope_id`` into the key (including ``dm_parts``), and
-    the CLI has no flag to persist one — ``_wake_scope_id`` recovers it only
-    from delivery_metadata or the adapter's ephemeral channel map, which is
-    empty after a gateway restart. Every other platform ignores ``scope_id``.
-    """
-    if explicit_mode is not None:
-        return explicit_mode
-
-    slack_needs_scope = platform == "slack"
-    participant = user_id or user_id_alt
-    route_ready = (
-        # api_server uses chat_id as the raw session id and self-posts to it,
-        # so it needs no gateway chat routing fields.
-        platform == "api_server"
-        or (not slack_needs_scope and chat_type == "dm")
-        or (
-            not slack_needs_scope
-            and chat_type == "thread"
-            and thread_id
-            and participant
-        )
-        or (
-            not slack_needs_scope
-            and chat_type in ("group", "channel")
-            and participant
-        )
-    )
-    if route_ready:
-        return None
-
-    # Only a FRESH row is forced passive; an existing row keeps whatever mode
-    # it was given. Legacy rows predate platform normalization, so match them
-    # case-insensitively — otherwise a re-subscribe inserts a second logical
-    # row under the normalized key and the notifier delivers twice.
-    existing = conn.execute(
-        """
-        SELECT 1 FROM kanban_notify_subs
-         WHERE task_id = ?
-           AND TRIM(LOWER(platform)) = ?
-           AND chat_id = ?
-           AND thread_id = ?
-        """,
-        (task_id, platform, chat_id, thread_id or ""),
-    ).fetchone()
-    return "notify" if existing is None else None
 
 
 # Late-bound origin namespace (see module docstring); imported LAST so this

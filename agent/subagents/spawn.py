@@ -12,15 +12,12 @@ tool calls or reasoning.
 """
 
 import logging
-import os
 import time
 import weakref
-from contextlib import nullcontext
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from utils import is_truthy_value
-from agent.kanban_ownership import delegated_child_kanban_env
 from tools.toolsets import TOOLSETS, get_toolset_names
 
 logger = logging.getLogger(__name__)
@@ -460,10 +457,7 @@ def _build_child_agent(
 
         child_checkpoint_required = checkpoint_required_from_config()
         child_persistence = _open_child_persistence(child_session_db)
-        # Fork (#125): a delegated child of a kanban worker must not inherit authority over the
-        # parent's task; mask the worker's kanban ownership while the child is built.
-        build_context = delegated_child_kanban_env() if os.environ.get("HERMES_KANBAN_TASK") else nullcontext()
-        with delegated_child_context(), build_context:
+        with delegated_child_context():
             try:
                 child = AIAgent(
                     **rt, max_iterations=max_iterations, prefill_messages=getattr(parent_agent, "prefill_messages", None),
@@ -600,9 +594,7 @@ def _run_single_child(
             # its give-up is the one report). ``unstarted_auto`` keeps the completion silent, ledger included.
             entry = {**_fabricated_entry(task_index, "interrupted", cancelled, child), "unstarted_auto": True}
             return run.settle(run.finish_failed(entry, run.close_steering(), preview=cancelled, summary=cancelled))
-        # Fork (#125): the child runs with the parent worker's kanban ownership masked.
-        with delegated_child_kanban_env():
-            result, failure_entry, _child_close_deferred = run.await_child()
+        result, failure_entry, _child_close_deferred = run.await_child()
         if failure_entry is not None:
             return run.settle(failure_entry)
         run.turn_exit_reason = result.get("turn_exit_reason") if isinstance(result, dict) else None

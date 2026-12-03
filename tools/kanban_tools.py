@@ -30,26 +30,6 @@ from tools.kanban_tools_schemas import (
 
 logger = logging.getLogger(__name__)
 
-_BLOCK_REASON_DEFAULT_MAX_CHARS = 600
-
-
-def _clip_block_reason(reason: str) -> str:
-    try:
-        limit = int(cfg_get(load_config(), "kanban", "block_reason_max_chars",
-                            default=_BLOCK_REASON_DEFAULT_MAX_CHARS))
-    except Exception:
-        limit = _BLOCK_REASON_DEFAULT_MAX_CHARS
-    if limit <= 0 or len(reason) <= limit:
-        return reason
-    marker = " […truncated; put detail in a kanban_comment]"
-    if limit <= len(marker):
-        return reason[:limit].rstrip()
-    return reason[:limit - len(marker)].rstrip() + marker
-
-
-KANBAN_BLOCK_SCHEMA["parameters"]["properties"]["reason"]["description"] += (
-    " Long reasons are truncated; put run ids, paths, commands, and other detail in a kanban_comment.")
-
 
 # --- Gating ---
 
@@ -848,15 +828,12 @@ def _handle_complete(args: dict, **kw) -> str:
 def _handle_block(args: dict, **kw) -> str:
     """Transition the task to blocked with a reason a human will read."""
     tid = _worker_guard("kanban_block", args)
-    reason = _clip_block_reason(_redact(
-        _require_text(args, "reason", "reason is required — explain what input you need")))
+    reason = _redact(
+        _require_text(args, "reason", "reason is required — explain what input you need"))
     kind = args.get("kind")
-    owner = args.get("owner")
     with _board(args.get("board")) as (kb, conn):
         _check(kind is None or kind in kb.VALID_BLOCK_KINDS,
                f"kind must be one of {sorted(kb.VALID_BLOCK_KINDS)} (or omit it)")
-        _check(owner is None or owner in kb.VALID_BLOCK_OWNERS,
-               f"owner must be one of {sorted(kb.VALID_BLOCK_OWNERS)} (or omit it)")
         # The goal loop treats ANY blocked status as terminal, so kanban_block
         # would be an escape hatch around the completion judge: goal_mode tasks
         # may only block on genuine external blockers.
@@ -873,10 +850,7 @@ def _handle_block(args: dict, **kw) -> str:
                f"{sorted(_GOAL_MODE_BLOCK_ALLOWED_KINDS)} (got {kind!r}). If the task is actually "
                f"finished or cannot proceed for another reason, call kanban_complete instead — "
                f"the completion judge will evaluate it.")
-        ok = kb.block_task(
-            conn, tid, reason=reason, kind=kind, owner=owner,
-            expected_run_id=_worker_run_id(tid),
-        )
+        ok = kb.block_task(conn, tid, reason=reason, kind=kind, expected_run_id=_worker_run_id(tid))
         _check(ok, f"could not block {tid} (unknown id or not in running/ready)")
         landed_kind = kb.get_task(conn, tid).block_kind
         extra: dict = {"block_kind": landed_kind}
@@ -1140,14 +1114,6 @@ def _handle_create(args: dict, **kw) -> str:
     assignee = args.get("assignee")
     _check(assignee, "assignee is required — name the profile that should execute this "
                      "task (the dispatcher will only spawn tasks with an assignee)")
-    from hermes_cli import kanban_db as _kb_validate
-    _check(not (assignee_error := _kb_validate.validate_assignee(assignee)), assignee_error or "invalid assignee")
-    # Prefer the request-scoped api_server origin binding over HERMES_SESSION_ID: the env
-    # var is clobbered with a subagent's internal id whenever a child agent is constructed
-    # in-process, which would stamp — and later wake — the wrong session.
-    from agent.subagents.background import _current_origin_session_id
-    session_id = (args.get("session_id") or _current_origin_session_id()
-                  or os.environ.get("HERMES_SESSION_ID"))
     # Workspace sharing is always explicit: omitted fields mean a fresh scratch workspace
     # even for a dispatcher-spawned creator (reusing the parent's path would let a child
     # mutate review evidence or race its checkout). Project identity is the one safe thing

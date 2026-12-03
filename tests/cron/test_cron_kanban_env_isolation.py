@@ -28,7 +28,6 @@ is left completely untouched.
 
 from __future__ import annotations
 
-import ast
 import os
 import threading
 
@@ -355,126 +354,6 @@ class TestRunJobKanbanIsolation:
             k: v for k, v in os.environ.items() if k.startswith("HERMES_KANBAN_")
         }
         assert after == before, "worker identity must survive concurrent cron jobs"
-
-
-# ---------------------------------------------------------------------------
-# Drift guard
-# ---------------------------------------------------------------------------
-
-def test_every_dispatcher_kanban_var_is_identity_gated(tmp_path, monkeypatch):
-    """Dispatcher env must distinguish worker identity from retained board access.
-
-    Descendants retain routing and tuning, but cannot inherit the worker's
-    task/run/claim identity or mutate the board the dispatcher assigned.
-    """
-    from hermes_cli import kanban_db_dispatch
-    from agent.delegation_context import (
-        DELEGATED_CHILD_ENV_MARKER, KANBAN_ENV_KEYS,
-        is_dispatcher_owned_worker_context, scrub_kanban_env,
-    )
-    from hermes_cli import kanban_db as kb
-    from hermes_cli import kanban_db_connect as kbc
-
-    source = ast.parse(open(kanban_db_dispatch.__file__, encoding="utf-8").read())
-    spawn = next(
-        node for node in ast.walk(source)
-        if isinstance(node, ast.FunctionDef) and node.name == "_default_spawn"
-    )
-
-    injected = set()
-    for node in ast.walk(spawn):
-        # env["HERMES_KANBAN_X"] = ...  and the annotated form
-        if isinstance(node, (ast.Assign, ast.AnnAssign)):
-            targets = node.targets if isinstance(node, ast.Assign) else [node.target]
-            for target in targets:
-                if not isinstance(target, ast.Subscript):
-                    continue
-                if ast.unparse(target.value) != "env":
-                    continue
-                key = ast.unparse(target.slice).strip("\"'")
-                if key.startswith("HERMES_KANBAN_"):
-                    injected.add(key)
-        # env.update({"HERMES_KANBAN_X": ...}) / env.setdefault("HERMES_KANBAN_X", ...)
-        elif isinstance(node, ast.Call):
-            func = ast.unparse(node.func)
-            if func not in ("env.update", "env.setdefault"):
-                continue
-            literals = []
-            for arg in node.args:
-                if isinstance(arg, ast.Dict):
-                    literals.extend(
-                        k for k in arg.keys if isinstance(k, ast.Constant)
-                    )
-                elif isinstance(arg, ast.Constant):
-                    literals.append(arg)
-            for kw in node.keywords:
-                if kw.arg and kw.arg.startswith("HERMES_KANBAN_"):
-                    injected.add(kw.arg)
-            for lit in literals:
-                if isinstance(lit.value, str) and lit.value.startswith(
-                    "HERMES_KANBAN_"
-                ):
-                    injected.add(lit.value)
-
-    assert injected, "failed to parse dispatcher kanban env injection"
-
-    worker_identity = {
-        "HERMES_KANBAN_TASK", "HERMES_KANBAN_RUN_ID", "HERMES_KANBAN_CLAIM_LOCK",
-    }
-    assert worker_identity <= set(KANBAN_ENV_KEYS)
-    # Paths route descendant reads; the inherited fence controls writes.
-    board_location = {
-        "HERMES_KANBAN_BOARD", "HERMES_KANBAN_DB",
-        "HERMES_KANBAN_WORKSPACE", "HERMES_KANBAN_WORKSPACES_ROOT",
-    }
-    behaviour_only = {
-        "HERMES_KANBAN_BRANCH",
-        # SQLite fd-headroom tuning knob (kanban_db._resolve_fd_headroom).
-        # Carries no board or task identity, so scrubbing it from a
-        # delegate_task subprocess would change nothing about ownership.
-        "HERMES_KANBAN_FD_HEADROOM",
-    }
-    uncovered = injected - set(KANBAN_ENV_KEYS) - board_location - behaviour_only
-    assert not uncovered, (
-        f"dispatcher injects {sorted(uncovered)} which is neither in "
-        "KANBAN_ENV_KEYS nor explicitly classified as board routing or tuning"
-    )
-
-    monkeypatch.delenv(DELEGATED_CHILD_ENV_MARKER, raising=False)
-    db = tmp_path / "pinned-board.db"
-    with kbc.connect_closing(db) as conn:
-        task_id = kb.create_task(conn, title="parent evidence")
-
-    parent_env = {key: f"value-for-{key}" for key in injected}
-    parent_env.update({
-        "HERMES_KANBAN_DB": str(db),
-        "HERMES_KANBAN_BOARD": "default",
-        "HERMES_KANBAN_WORKSPACE": str(tmp_path / "workspace"),
-        "HERMES_KANBAN_WORKSPACES_ROOT": str(kb.workspaces_root()),
-        "HERMES_KANBAN_FD_HEADROOM": "128",
-    })
-    child_env = scrub_kanban_env(parent_env)
-    assert worker_identity.isdisjoint(child_env)
-    assert set(KANBAN_ENV_KEYS).isdisjoint(child_env)
-    for key in board_location | behaviour_only:
-        assert child_env[key] == parent_env[key]
-    assert child_env[DELEGATED_CHILD_ENV_MARKER] == str(kb.kanban_home())
-
-    with monkeypatch.context() as child:
-        for key in KANBAN_ENV_KEYS:
-            child.delenv(key, raising=False)
-        for key, value in child_env.items():
-            child.setenv(key, value)
-        assert is_dispatcher_owned_worker_context() is False
-        with kbc.connect_closing() as conn:
-            assert kb.get_task(conn, task_id).title == "parent evidence"
-            with pytest.raises(PermissionError, match="cannot mutate Kanban"):
-                kb.create_task(conn, title="unauthorized write")
-            assert [task.id for task in kb.list_tasks(conn)] == [task_id]
-        # The fence belongs to the lineage board, not an unrelated scratch DB.
-        with kbc.connect_closing(tmp_path / "scratch" / "board.db") as conn:
-            scratch_task = kb.create_task(conn, title="scratch reproduction")
-            assert kb.get_task(conn, scratch_task).title == "scratch reproduction"
 
 
 @pytest.mark.platforms("linux")

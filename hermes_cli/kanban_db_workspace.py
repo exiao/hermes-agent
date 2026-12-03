@@ -648,13 +648,10 @@ def _git_current_branch(path: Path) -> Optional[str]:
 
 
 def _is_linked_worktree_checkout(path: Path) -> bool:
-    """True when *path* is the root of a linked worktree (git-dir differs from common-dir).
+    """True when *path* is a linked worktree (git-dir differs from common-dir).
 
-    One ``rev-parse`` call answers both directories; a subdirectory of a worktree does not count.
+    One ``rev-parse`` call answers both directories.
     """
-    repo_root = _git_toplevel(path)
-    if repo_root is None or path.resolve(strict=False) != repo_root:
-        return False
     out = _kb._git_out(
         path, "rev-parse", "--path-format=absolute", "--git-dir", "--git-common-dir"
     )
@@ -673,8 +670,6 @@ def _nearest_existing_path(path: Path) -> Path:
 
 def _repo_root_for_worktree_target(path: Path) -> Optional[Path]:
     current = _nearest_existing_path(path).resolve(strict=False)
-    if current.is_file():
-        return None
     while True:
         repo_root = _git_toplevel(current)
         if repo_root is not None:
@@ -682,103 +677,6 @@ def _repo_root_for_worktree_target(path: Path) -> Optional[Path]:
         if current == current.parent:
             return None
         current = current.parent
-
-
-def _worktree_base_ref(repo_root: Path) -> str:
-    """Return the ref new task worktrees branch from.
-
-    Prefer ``origin/<default>`` (after a best-effort targeted fetch) so a task's
-    base is the repo's true upstream tip. Basing off ``HEAD`` is wrong twice
-    over: the main checkout may be parked on an arbitrary branch (a local PR
-    review, a stacked feature), silently baking foreign commits into every
-    spawned task's diff, and even on the default branch it may be stale. Fall
-    back to ``HEAD`` only when there is no usable remote (local-only repos,
-    tests).
-
-    Offline fallback contract: when ``origin`` is unreachable, the ``ls-remote``
-    probe is the single network attempt — we do NOT retry a fetch per candidate
-    (that would stall the dispatcher for minutes before the ``HEAD`` fallback).
-    Offline, candidates are verified against already-cached refs only. If the
-    local ``origin/HEAD`` symref is absent AND neither cached ``origin/main`` nor
-    ``origin/master`` resolves, this returns ``HEAD`` (the pre-fix behavior). We
-    deliberately do NOT guess the remote default among other cached ``origin/*``
-    refs — an arbitrary cached ref could be a parked feature or review branch,
-    reintroducing exactly the foreign-commit contamination this function exists
-    to prevent, and provenance is unrecoverable while offline. A
-    non-``main``/``master`` remote default is only honored when discoverable
-    online (``ls-remote --symref``) or already recorded in ``origin/HEAD``.
-    """
-    try:
-        head_ref = subprocess.run(
-            ["git", "-C", str(repo_root), "symbolic-ref", "refs/remotes/origin/HEAD"],
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=30,
-            check=False,
-        )
-    except Exception:
-        head_ref = None
-
-    candidates = []
-    remote_reachable = False
-    try:
-        remote_head = subprocess.run(
-            ["git", "-C", str(repo_root), "ls-remote", "--symref", "origin", "HEAD"],
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=60,
-            check=False,
-        )
-        remote_reachable = remote_head.returncode == 0
-        for line in remote_head.stdout.splitlines():
-            if line.startswith("ref: refs/heads/") and line.endswith("\tHEAD"):
-                remote_branch = line.removeprefix("ref: refs/heads/").removesuffix("\tHEAD")
-                candidates.append(f"origin/{remote_branch}")
-                break
-    except Exception:
-        pass
-    if head_ref is not None and head_ref.returncode == 0 and head_ref.stdout.strip():
-        # refs/remotes/origin/<default> -> origin/<default>
-        candidates.append(head_ref.stdout.strip().removeprefix("refs/remotes/"))
-    candidates.extend(("origin/main", "origin/master"))
-    for candidate in dict.fromkeys(candidates):
-        branch = candidate.removeprefix("origin/")
-        try:
-            # Only spend a network fetch when the remote answered the probe
-            # above. When origin is unreachable, ``ls-remote`` already burned
-            # its timeout; retrying a fetch per candidate would stall the
-            # dispatcher for minutes before the HEAD fallback. Offline, we only
-            # verify already-cached refs locally.
-            if remote_reachable:
-                subprocess.run(
-                    ["git", "-C", str(repo_root), "fetch", "origin", "--quiet",
-                     f"+refs/heads/{branch}:refs/remotes/{candidate}"],
-                    capture_output=True,
-                    text=True,
-                    encoding="utf-8",
-                    errors="replace",
-                    timeout=60,
-                    check=False,
-                )
-            verify = subprocess.run(
-                ["git", "-C", str(repo_root), "rev-parse", "--verify", "--quiet",
-                 f"{candidate}^{{commit}}"],
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                timeout=30,
-                check=False,
-            )
-            if verify.returncode == 0:
-                return candidate
-        except Exception:
-            pass  # offline is fine; the ref check below decides
-    return "HEAD"
 
 
 def _ensure_git_worktree(repo_root: Path, target: Path, branch_name: str) -> None:
@@ -791,7 +689,7 @@ def _ensure_git_worktree(repo_root: Path, target: Path, branch_name: str) -> Non
     if _git_branch_exists(repo_root, branch_name):
         args = ["worktree", "add", str(target), branch_name]
     else:
-        args = ["worktree", "add", "-b", branch_name, str(target), _worktree_base_ref(repo_root)]
+        args = ["worktree", "add", "-b", branch_name, str(target), "HEAD"]
     result = _git(repo_root, *args, timeout=60)
     if result.returncode != 0:
         stderr = (result.stderr or result.stdout or "").strip()
@@ -866,8 +764,6 @@ def _resolve_worktree_workspace(task: Task, *, board: Optional[str] = None) -> t
         return requested_resolved, actual_branch or branch_name
 
     repo_root = _git_toplevel(requested)
-    if requested.exists() and repo_root is not None and _path_key(requested_resolved) != _path_key(repo_root):
-        raise ValueError(f"task {task.id} worktree path must use the checkout root, not a subdirectory")
     if repo_root is not None and _path_key(requested_resolved) == _path_key(repo_root):
         return _anchored_worktree(repo_root, task.id, branch_name)
 
@@ -881,9 +777,7 @@ def _resolve_worktree_workspace(task: Task, *, board: Optional[str] = None) -> t
     return requested, branch_name
 
 
-def resolve_workspace(
-    task: Task, *, board: Optional[str] = None, conn: Optional[sqlite3.Connection] = None
-) -> Path:
+def resolve_workspace(task: Task, *, board: Optional[str] = None) -> Path:
     """Resolve (and create if needed) the workspace for a task.
 
     ``scratch``: ``<board-root>/workspaces/<id>/`` — path-stable across the
@@ -894,19 +788,7 @@ def resolve_workspace(
     a concrete path is created/reused, none -> the board's ``default_workdir``
     (raises if unset rather than guessing). Persist via ``set_workspace_path``.
     """
-    kind, path = _kb._strip_workspace_scheme(task.workspace_kind, task.workspace_path)
-    kind = kind or "scratch"
-    if kind != task.workspace_kind or path != task.workspace_path:
-        task.workspace_kind = kind
-        task.workspace_path = path
-        if conn is not None:
-            with _kb.write_txn(conn):
-                conn.execute(
-                    "UPDATE tasks SET workspace_kind = ?, workspace_path = ? WHERE id = ?",
-                    (kind, path, task.id),
-                )
-    task.workspace_kind = kind
-    task.workspace_path = path
+    kind = task.workspace_kind or "scratch"
     if kind == "worktree":
         return _resolve_worktree_workspace(task, board=board)[0]
     if kind == "scratch" and not task.workspace_path:
