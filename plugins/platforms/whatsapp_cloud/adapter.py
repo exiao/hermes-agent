@@ -1167,6 +1167,8 @@ def register(ctx) -> None:
         platform_hint=_PLATFORM_HINT,
         # Adapter lacks edit_message; promote once it lands.
         display_tier="low",
+        # Fork: customer-facing channel; raw commands/code stay out of tool progress.
+        display_overrides={"hide_code_in_progress": True},
         env_overrides=gateway_env.ENV_OVERRIDES,
         env_enable_credentials=gateway_env.ENV_ENABLE_CREDENTIALS, **gateway_env.AUTHZ,
     )

@@ -68,6 +68,28 @@ class TestResolveDisplaySetting:
         assert resolve_display_setting(config, "slack", "tool_progress") == "off"
         assert resolve_display_setting(config, "telegram", "tool_progress") == "all"
 
+class TestHideCodeInProgressDefaults:
+    """Code-bearing tool previews are hidden by default on the customer-facing WhatsApp Cloud
+    channel and shown by default on personal ones (fork)."""
+
+    def test_whatsapp_cloud_hides_code_by_default(self):
+        from gateway.display_config import resolve_display_setting
+        from hermes_cli.plugins import discover_plugins
+        discover_plugins()  # WhatsApp Cloud is a plugin platform; its PlatformEntry carries the default
+        assert resolve_display_setting({}, "whatsapp_cloud", "hide_code_in_progress") is True
+
+    def test_whatsapp_cloud_opt_out_still_possible(self):
+        from gateway.display_config import resolve_display_setting
+        config = {"display": {"platforms": {"whatsapp_cloud": {"hide_code_in_progress": False}}}}
+        assert resolve_display_setting(config, "whatsapp_cloud", "hide_code_in_progress") is False
+
+    def test_personal_platforms_keep_code_visible(self):
+        from gateway.display_config import resolve_display_setting
+        assert resolve_display_setting({}, "telegram", "hide_code_in_progress") is False
+        assert resolve_display_setting({}, "discord", "hide_code_in_progress") is False
+        assert resolve_display_setting({}, "unknown_platform", "hide_code_in_progress") is False
+
+
 # ---------------------------------------------------------------------------
 # Backward compatibility: tool_progress_overrides
 # ---------------------------------------------------------------------------

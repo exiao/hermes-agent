@@ -24,8 +24,6 @@ from agent.credential_pool import (  # custom_provider_pool_key_candidates is re
     custom_provider_pool_key_candidates, load_pool,
 )
 from agent.secret_scope import get_secret_str
-
-_getenv = get_secret_str  # fork tests and callers import this profile-scoped reader by name
 from hermes_cli.auth import (  # resolve_external_process_provider_credentials is read via origin by runtime_provider_backends
     ACTUAL_LOCAL_NOAUTH_PLACEHOLDER, AuthError, DEFAULT_CODEX_BASE_URL, MODEL_RATE_LIMITED_CODE, DEFAULT_QWEN_BASE_URL, DEFAULT_XAI_OAUTH_BASE_URL,
     PROVIDER_REGISTRY, _agent_key_is_usable, _nous_inference_env_override, _qwen_base_url, format_auth_error, resolve_provider,

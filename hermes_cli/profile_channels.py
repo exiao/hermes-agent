@@ -117,32 +117,46 @@ def is_root_inherited_channel_key(name: str) -> bool:
     inherited the default's token would connect (or be counted as connecting) the same bot twice —
     the duplicate-credential guard upstream's multiplexer and ``gateway migrate`` enforce. A profile
     that wants a channel names it in its own ``.env``, or routes through the default's bot.
+    Prefixes shared with tools (``TWILIO_``, ``EMAIL_``) are inherited except for their policy keys.
     Static and import-light (built-in platforms, platforms that left core, gateway-wide policy):
     it runs inside every scope build, before plugins are discovered."""
     if name in _GATEWAY_POLICY_KEYS:
         return True
+    if name.startswith(_TOOL_SHARED_PREFIXES):
+        return name.endswith(_POLICY_MARKERS)
     return name.startswith(_root_channel_prefixes())
 
 
+_TOOL_SHARED_PREFIXES = tuple(p for group in _SHARED_WITH_TOOLS.values() for p in group)
 _ROOT_CHANNEL_PREFIXES: Optional[tuple[str, ...]] = None
 
 
 def _root_channel_prefixes() -> tuple[str, ...]:
+    """Channel env prefixes; cached only once every source loaded, so a transient import failure
+    can't pin a partial list that lets channel keys through for the life of the process."""
     global _ROOT_CHANNEL_PREFIXES
-    if _ROOT_CHANNEL_PREFIXES is None:
-        prefixes: set[str] = {p for group in _SHARED_WITH_TOOLS.values() for p in group}
-        with contextlib.suppress(Exception):
-            from gateway.config import Platform
-            for member in Platform.__members__.values():
-                if member.value != "local":
-                    prefixes.update(platform_env_prefixes(member.value))
-        with contextlib.suppress(Exception):
-            for feature in _left_core_platforms():
-                prefixes.update(platform_env_prefixes(feature.platform))
-                prefixes.update(feature.channel_env_prefixes or ())
-                prefixes.update(feature.enable_env or ())
-        _ROOT_CHANNEL_PREFIXES = tuple(sorted(prefixes))
-    return _ROOT_CHANNEL_PREFIXES
+    if _ROOT_CHANNEL_PREFIXES is not None:
+        return _ROOT_CHANNEL_PREFIXES
+    prefixes: set[str] = set()
+    complete = True
+    try:
+        from gateway.config import Platform
+        for member in Platform.__members__.values():
+            if member.value != "local":
+                prefixes.update(platform_env_prefixes(member.value))
+    except Exception:
+        complete = False
+    try:
+        for feature in _left_core_platforms():
+            prefixes.update(platform_env_prefixes(feature.platform))
+            prefixes.update(feature.channel_env_prefixes or ())
+            prefixes.update(feature.enable_env or ())
+    except Exception:
+        complete = False
+    found = tuple(sorted(p for p in prefixes if not p.startswith(_TOOL_SHARED_PREFIXES)))
+    if complete:
+        _ROOT_CHANNEL_PREFIXES = found
+    return found
 
 
 def platform_ids(source_dir: Optional[Path] = None) -> list[str]:

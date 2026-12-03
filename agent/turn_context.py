@@ -1235,12 +1235,6 @@ def _sync_compressor_runtime(agent: Any) -> None:
             provider=provider,
         ) or context_length
 
-    cooldown_deadline = float(
-        getattr(compressor, "_summary_failure_cooldown_until", 0.0) or 0.0
-    )
-    cooldown_persist_failed = bool(
-        getattr(compressor, "_cooldown_persist_failed", False)
-    )
     ineffective_count = int(
         getattr(compressor, "_ineffective_compression_count", 0) or 0
     )
@@ -1268,9 +1262,6 @@ def _sync_compressor_runtime(agent: Any) -> None:
                 "set_compression_ineffective_count", "compression ineffective count", ineffective_count,
             )):
                 compressor._ineffective_count_persist_failed = True
-    if cooldown_deadline > time.monotonic():
-        compressor._summary_failure_cooldown_until = cooldown_deadline
-        compressor._cooldown_persist_failed = cooldown_persist_failed
 
 
 def build_turn_context(

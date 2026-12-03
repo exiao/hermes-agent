@@ -1197,8 +1197,10 @@ def load_hermes_dotenv(
     # the profile file may override it. Derive from the explicit home argument
     # so isolated/test homes never inherit the operator's real credentials.
     # A profile run elsewhere resolves its secrets on that backend, so no root layer here either.
+    # Same rule as agent.secret_scope: only a named profile (``<root>/profiles/<name>``) inherits.
+    from agent.secret_scope import _profiles_inherit_root_env
     root_env: Path | None = None
-    if not elsewhere:
+    if not elsewhere and home_path.parent.name == "profiles" and _profiles_inherit_root_env():
         try:
             from hermes_constants import get_default_hermes_root
             candidate = get_default_hermes_root(home_path) / ".env"
@@ -1215,10 +1217,6 @@ def load_hermes_dotenv(
     if project_env_path and project_env_path.exists():
         _sanitize_env_file_if_needed(project_env_path)
 
-    if root_env is not None:
-        from agent.secret_scope import _profiles_inherit_root_env
-        if not _profiles_inherit_root_env():
-            root_env = None
     if root_env and root_env.exists():
         # Shared API keys only: a messaging-channel credential stays with the root profile.
         from hermes_cli.profile_channels import is_root_inherited_channel_key

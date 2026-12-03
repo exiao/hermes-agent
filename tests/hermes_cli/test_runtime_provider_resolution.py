@@ -185,6 +185,25 @@ def test_resolve_runtime_provider_anthropic_pool_respects_config_base_url(monkey
         assert resolved["api_key"] != "pool-token"
 
 
+def test_codex_proxy_entry_keeps_responses_wire(monkeypatch):
+    """``providers.openai-codex.base_url`` (a local Codex proxy) keeps the Responses wire on the
+    entry's own route; URL detection alone would send a loopback URL chat_completions."""
+    monkeypatch.setattr(
+        rp,
+        "load_config",
+        lambda: {
+            "model": {"provider": "anthropic", "default": "claude-opus-4-6"},
+            "providers": {"openai-codex": {"base_url": "http://127.0.0.1:10100/v1"}},
+        },
+    )
+    monkeypatch.setattr(rp, "load_pool", lambda provider: None)
+
+    resolved = rp.resolve_runtime_provider(requested="openai-codex")
+
+    assert resolved["api_mode"] == "codex_responses"
+    assert resolved["base_url"].rstrip("/") == "http://127.0.0.1:10100/v1"
+
+
 def test_anthropic_named_entry_explicit_transport_still_wins(monkeypatch):
     """The Messages default applies only when the entry names no transport of its own."""
     monkeypatch.setattr(

@@ -36,6 +36,15 @@ class TestRedactForApproval:
         assert self.SECRET not in seen["command"] and self.SECRET not in seen["description"]
         assert seen["kwargs"] == {"allow_permanent": False}
 
+    @pytest.mark.parametrize("command", [
+        "rm -rf api-/../../../Users/me",
+        "rm -rf hf_cache_dir_for_models/",
+        "systemctl stop api-gateway-production",
+    ])
+    def test_paths_and_service_names_stay_visible(self, command):
+        """The person approving must see the real target, not ``***``."""
+        assert gate._redact_for_approval(command) == command
+
     def test_plain_text_unchanged(self):
         assert gate._redact_for_approval("git status") == "git status"
 

@@ -855,16 +855,6 @@ def test_runtime_sync_blocks_after_strike_repair_write_fails(tmp_path):
     assert agent.context_compressor._automatic_compression_blocked() is True
 
 
-def test_runtime_sync_keeps_failed_local_cooldown_through_refresh(tmp_path):
-    agent = _make_agent_with_cooldown(tmp_path / "state.db", "sess-1")
-    compressor = agent.context_compressor
-    with patch.object(agent._session_db.messages, "record_compression_cooldown", side_effect=Exception("state DB locked")):
-        compressor._record_compression_failure_cooldown(60, "timeout")
-        agent.model = "new-runtime-model"
-        _build(agent)
-
-    assert compressor.get_active_compression_failure_cooldown(refresh=True) is not None
-
 
 def test_prologue_names_a_subagent_run_after_its_goal_without_a_model_call():
     """A delegate run gets ``Subagent: <goal>`` at derived authority so it reads as machinery

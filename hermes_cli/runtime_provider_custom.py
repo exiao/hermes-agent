@@ -307,16 +307,19 @@ def _match_new_style_provider(
         # v12 migration writes ``transport``; hand-edited configs may still use ``api_mode``.
         # Accept both or migrated configs silently downgrade to chat_completions.
         api_mode = rp._parse_api_mode(entry.get("api_mode") or entry.get("transport"))
-        if api_mode is None and _normalize_custom_provider_name(str(ep_name)) == "anthropic":
-            # Fork: ``providers.anthropic.base_url`` is how an Anthropic proxy (e.g. a loopback
-            # billing proxy) is configured. The entry owns the route (custom:anthropic, #151775),
-            # but its wire stays the Messages API; URL detection would send chat_completions.
-            api_mode = "anthropic_messages"
+        if api_mode is None:
+            # Fork: ``providers.<builtin>.base_url`` is how a local proxy for a built-in provider
+            # is configured. The entry owns the route (custom:<name>, #151775) but keeps that
+            # provider's native wire; URL detection would send chat_completions.
+            api_mode = _BUILTIN_PROXY_WIRE.get(_normalize_custom_provider_name(str(ep_name)))
         _lift_common_custom_fields(
             entry, result, provider_key=_clean(ep_name), key_env=key_env, api_mode=api_mode,
         )
         return result, ep_name
     return None
+
+
+_BUILTIN_PROXY_WIRE = {"anthropic": "anthropic_messages", "openai-codex": "codex_responses"}
 
 
 def _match_legacy_custom_provider(requested_norm: str, custom_providers) -> Optional[tuple[dict[str, Any], dict]]:

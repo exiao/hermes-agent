@@ -173,7 +173,8 @@ def test_profile_inherits_root_env_secret(tmp_path, monkeypatch):
     monkeypatch.delenv("HERMES_PROFILES_INHERIT_ROOT_ENV", raising=False)  # fork default: on
     root = tmp_path / ".hermes"
     root.mkdir()
-    (root / ".env").write_text("CPE_GITHUB_TOKEN=tok-from-root\n", encoding="utf-8")
+    (root / ".env").write_text(
+        "CPE_GITHUB_TOKEN=tok-from-root\nTELEGRAM_BOT_TOKEN=123:root-bot\n", encoding="utf-8")
 
     profile = root / "profiles" / "code-reviewer"
     profile.mkdir(parents=True)
@@ -183,9 +184,11 @@ def test_profile_inherits_root_env_secret(tmp_path, monkeypatch):
     monkeypatch.setattr(Path, "home", classmethod(lambda cls: tmp_path))
     monkeypatch.setenv("HERMES_HOME", str(profile))
     monkeypatch.delenv("CPE_GITHUB_TOKEN", raising=False)
+    monkeypatch.delenv("TELEGRAM_BOT_TOKEN", raising=False)
 
     loaded = load_hermes_dotenv(hermes_home=profile)
 
+    assert os.getenv("TELEGRAM_BOT_TOKEN") is None  # a bot token stays with the root profile
     assert (root / ".env") in loaded
     assert (profile / ".env") in loaded
     # Root .env loads first as the base layer, profile .env on top.

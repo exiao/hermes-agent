@@ -39,14 +39,14 @@ class TestRuntimeProviderUsesScope:
             ss.reset_secret_scope(tok_b)
 
     def test_getenv_fails_closed_unscoped(self, monkeypatch):
-        from hermes_cli.runtime_provider import _getenv
+        from agent.secret_scope import get_secret_str as _getenv
         monkeypatch.setenv("OPENROUTER_API_KEY", "sk-leak")
         ss.set_multiplex_active(True)
         with pytest.raises(ss.UnscopedSecretError):
             _getenv("OPENROUTER_API_KEY")
 
     def test_getenv_global_var_still_reads_environ(self, monkeypatch):
-        from hermes_cli.runtime_provider import _getenv
+        from agent.secret_scope import get_secret_str as _getenv
         monkeypatch.setenv("HERMES_MAX_ITERATIONS", "42")
         ss.set_multiplex_active(True)
         # global var: no scope needed, no raise

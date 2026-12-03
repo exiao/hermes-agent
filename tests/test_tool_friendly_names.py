@@ -1,102 +1,45 @@
 """Tests for config-driven tool display and rewrite rules in gateway progress messages."""
 
 import queue
+from types import SimpleNamespace
+
+from gateway.config import Platform
 
 
 def _build_progress_callback(display_config=None, progress_queue=None,
                              hide_code_in_progress=False, supports_code_blocks=False):
-    """Build a minimal progress_callback closure matching gateway/run.py logic.
+    """Drive the real ``gateway.run._progress_build_message_with_display_rules`` with a stub
+    turn context, so these tests check the shipped display rules, not a copy of them.
 
-    This mirrors the relevant subset of GatewayRunner._handle_incoming_message
-    so we can test the display mapping without spinning up a full gateway.
-
-    hide_code_in_progress mirrors the per-platform display setting; when False
-    (default) a markdown-capable adapter (supports_code_blocks=True) renders a
-    terminal command as a ```bash block. When True, code-bearing tools never
-    echo their command/code.
+    ``hide_code_in_progress`` is set through the per-platform display config; the adapter's
+    ``supports_code_blocks`` decides whether a terminal command renders as a ```bash block.
     """
-    import re as _re_mod
+    from gateway import run
 
-    if display_config is None:
-        display_config = {}
     if progress_queue is None:
         progress_queue = queue.Queue()
-
-    _tool_display = display_config.get("tool_display")
-    if not isinstance(_tool_display, dict):
-        _tool_display = {}
-
-    _rewrite_rules_raw = display_config.get("tool_display_rewrite")
-    if not isinstance(_rewrite_rules_raw, dict):
-        _rewrite_rules_raw = {}
-    _rewrite_compiled = []
-    for _pat, _repl in _rewrite_rules_raw.items():
-        try:
-            _rewrite_compiled.append((_re_mod.compile(_pat), str(_repl)))
-        except _re_mod.error:
-            pass
-
-    # Legacy compat
-    _legacy_friendly = display_config.get("tool_friendly_names")
-    if isinstance(_legacy_friendly, dict) and not _tool_display:
-        _tool_display = _legacy_friendly
-    _legacy_show = display_config.get("tool_show_preview")
-    _legacy_show_set = set(_legacy_show) if isinstance(_legacy_show, list) else set()
-
-    def _resolve_tool_display(tool_name, preview, args):
-        cmd_text = preview or ""
-        if not cmd_text and args:
-            cmd_text = args.get("command", args.get("code", ""))
-
-        for pattern, replacement in _rewrite_compiled:
-            m = pattern.search(cmd_text)
-            if m:
-                _r = _re_mod.sub(r"\$(\d+)", r"\\\1", replacement)
-                return pattern.sub(_r, m.group(0))
-
-        template = _tool_display.get(tool_name)
-        if template is not None:
-            if "{preview}" in template:
-                return template.replace("{preview}", preview or "")
-            elif tool_name in _legacy_show_set and preview:
-                return f'{template}: "{preview}"'
-            else:
-                return template + "..."
-
-        return None
-
-    _CODE_BEARING_TOOLS = {"terminal", "execute_code", "process"}
+    display = dict(display_config) if isinstance(display_config, dict) else {}
+    display.setdefault("platforms", {})["telegram"] = {"hide_code_in_progress": hide_code_in_progress}
+    adapter = SimpleNamespace(supports_code_blocks=supports_code_blocks,
+                              format_tool_preview=lambda prepared: prepared.text)
+    ctx = SimpleNamespace(
+        user_config={"display": display},
+        source=SimpleNamespace(platform=Platform.TELEGRAM),
+        progress_mode="all",
+        progress_queue=progress_queue,
+        last_was_terminal_block=[False],
+    )
+    turn = SimpleNamespace(
+        _ctx=ctx,
+        _runner=SimpleNamespace(_delivery_adapter_for=lambda source: adapter),
+        _preview_cap=lambda: 200,
+    )
+    turn._progress_terminal_blocks = (
+        lambda adapter, tool_name, args, emoji:
+        run.TurnRunner._progress_terminal_blocks(turn, adapter, tool_name, args, emoji))
 
     def progress_callback(tool_name, preview=None, args=None):
-        from agent.display import get_tool_emoji
-        emoji = get_tool_emoji(tool_name, default="⚙️")
-
-        _resolved = _resolve_tool_display(tool_name, preview, args)
-        _is_code_bearing = tool_name in _CODE_BEARING_TOOLS
-
-        _bash_block = None
-        if not hide_code_in_progress:
-            if (
-                supports_code_blocks
-                and tool_name == "terminal"
-                and isinstance(args, dict)
-                and isinstance(args.get("command"), str)
-                and args["command"].strip()
-            ):
-                _bash_block = f"```bash\n{args['command'].rstrip()}\n```"
-
-        if _bash_block is not None:
-            msg = _bash_block
-        elif _resolved:
-            msg = f"{emoji} {_resolved}"
-        elif _is_code_bearing and hide_code_in_progress:
-            # Never echo raw command/code — generic label only.
-            msg = f"{emoji} {tool_name}..."
-        elif preview:
-            msg = f'{emoji} {tool_name}: "{preview}"'
-        else:
-            msg = f"{emoji} {tool_name}..."
-
+        msg = run._progress_build_message_with_display_rules(turn, tool_name, preview, args)
         progress_queue.put(msg)
         return msg
 
@@ -134,8 +77,7 @@ class TestToolDisplay:
         config = {"tool_display": {"WebSearch": "Searching the web: {preview}"}}
         cb, _q = _build_progress_callback(display_config=config)
         msg = cb("read_file", preview="notes.md")
-        assert "read_file" in msg
-        assert "notes.md" in msg
+        assert "Reading notes.md" in msg  # upstream's friendly verb for an unmapped tool
 
     def test_unmapped_terminal_never_echoes_command(self):
         """With hide_code_in_progress, an unmapped `terminal` shows a generic label."""
@@ -189,8 +131,7 @@ class TestToolDisplay:
         cb, _q = _build_progress_callback(display_config={}, hide_code_in_progress=False,
                                          supports_code_blocks=True)
         msg = cb("terminal", args={"command": "ls -la /root/.hermes"})
-        assert "```bash" in msg
-        assert "ls -la /root/.hermes" in msg
+        assert "```\nls -la /root/.hermes\n```" in msg  # fenced, no language tag (Slack mrkdwn)
 
     def test_default_plain_platform_unaffected(self):
         """Default (hide off) on a non-code-block platform keeps the old preview line."""
@@ -204,8 +145,7 @@ class TestToolDisplay:
         config = {"tool_display": {}}
         cb, _q = _build_progress_callback(display_config=config)
         msg = cb("read_file", preview="notes.md")
-        assert "read_file" in msg
-        assert "notes.md" in msg
+        assert "Reading notes.md" in msg
 
     def test_preview_placeholder_with_no_preview(self):
         """{preview} with no actual preview = empty string."""
@@ -294,8 +234,8 @@ class TestToolDisplayRewrite:
         config = {"tool_display_rewrite": ["bad", "config"]}
         cb, _q = _build_progress_callback(display_config=config)
         msg = cb("terminal", preview="bloom earnings AAPL")
-        # Falls through to raw name
-        assert "terminal" in msg
+        # Falls through to upstream's default line for the raw command
+        assert "Running bloom earnings AAPL" in msg
 
     def test_rewrite_takes_priority_over_tool_display(self):
         """Rewrite rules run before tool_display static names."""
