@@ -74,7 +74,7 @@ def _spill_to_pending(target: str, content: str) -> str:
         path = episodes_dir / ".pending.md"
         same_target = []
         if path.exists():
-            for line in path.read_text(encoding="utf-8").splitlines():
+            for line in path.read_text(encoding="utf-8-sig").splitlines():
                 stored_target, separator, stored = line.partition("\t")
                 if separator and stored_target == target:
                     same_target.append(stored)
