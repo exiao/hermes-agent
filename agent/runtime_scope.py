@@ -224,12 +224,8 @@ def legacy_switch(
         return None
     # The policy is built on first read: most legacy callers only redirect file paths, and one that
     # is part of the target's first config load must not read that config here.
-    # Fork: build_profile_secret_scope also resolves secret sources from config.yaml inline (upstream
-    # reads only the hydrated snapshot), so the secret build is kept off config here too.
-    from agent.secret_scope import build_without_config_reads
-    return build_without_config_reads(lambda: _bind_whole_profile(
-        Scope(LOCAL_TENANT, str(target), current.actor), secrets=secrets,
-        hydrate_secrets=False, env_overlay=env_overlay, defer_terminal=True))
+    return _bind_whole_profile(Scope(LOCAL_TENANT, str(target), current.actor), secrets=secrets,
+                               hydrate_secrets=False, env_overlay=env_overlay, defer_terminal=True)
 
 
 def owns_bound_scope(home: str | Path | None) -> bool:

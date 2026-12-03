@@ -20,7 +20,6 @@ import/patch target): ``terminal_tool_config`` (TERMINAL_* reads, ``_quiet``),
 """
 
 import json
-import copy
 import logging
 import os
 import time
@@ -40,9 +39,8 @@ def _redact_terminal_error_text(value: Any) -> str:
 
 
 from tools.registry import tool_error
-# _create_configured_env is defined below (fork: build_container_config keeps every container key).
 from terminal_backends.lifecycle import (
-    _call_in_flight, _cleanup_inactive_envs,
+    _call_in_flight, _cleanup_inactive_envs, _create_configured_env,
     _evict_environment_for_task, cleanup_all_environments, drain_teardown_workers, ensure_task_env,
 )
 from terminal_backends.config import (
@@ -53,93 +51,10 @@ from terminal_backends.config import (
 )
 from terminal_backends.backends import (
     _REQUIREMENT_CHECKERS, _VERCEL_SANDBOX_DEFAULT_CWD, _check_plugin_requirements,
-    _get_modal_backend_state, _ManagedModalEnvironment, _ModalEnvironment,
     _record_unavailable_reason, terminal_backend_unavailable_reason,
 )
 # display_hermes_home imported lazily at call site (stale-module safety during hermes update)
 from tools.tool_backend_helpers import coerce_modal_mode, managed_nous_tools_enabled
-
-CONTAINER_ENV_TYPES = {"docker", "singularity", "modal", "daytona", "vercel_sandbox"}
-_CONTAINER_CONFIG_DEFAULTS: dict[str, Any] = {
-    "container_cpu": 1, "container_memory": 5120, "container_disk": 51200,
-    "container_persistent": True, "container_idle_timeout": 0, "lifetime_seconds": 300,
-    "modal_mode": "auto", "vercel_runtime": "", "vercel_image": "", "docker_volumes": [],
-    "docker_mount_cwd_to_workspace": False, "docker_forward_env": [], "docker_env": {},
-    "docker_run_as_host_user": False, "docker_extra_args": [], "docker_shm_size": "1g",
-    "docker_network": True, "docker_persist_across_processes": True,
-    "docker_shared_container_key": "", "docker_orphan_reaper": True, "docker_snap_compat": False,
-    "docker_image_pinned": False,
-}
-
-
-def build_container_config(env_type: str, config: dict[str, Any]) -> Optional[dict[str, Any]]:
-    if env_type not in CONTAINER_ENV_TYPES:
-        return None
-    return {key: config.get(key, copy.deepcopy(default))
-            for key, default in _CONTAINER_CONFIG_DEFAULTS.items()}
-
-
-def _nonnegative_int(value: Any) -> int:
-    try:
-        return max(0, int(value))
-    except (TypeError, ValueError):
-        return 0
-
-
-def _create_environment(*, env_type: str, image: str, cwd: str, timeout: int,
-                        ssh_config=None, container_config=None, local_config=None,
-                        task_id="default", host_cwd=None, probe_only=False):
-    """Upstream backend dispatcher with the fork's Modal idle-timeout plumbing."""
-    if env_type != "modal":
-        from terminal_backends.backends import _create_environment as backend_create
-        return backend_create(
-            env_type=env_type, image=image, cwd=cwd, timeout=timeout,
-            ssh_config=ssh_config, container_config=container_config,
-            local_config=local_config, task_id=task_id, host_cwd=host_cwd, probe_only=probe_only)
-    cc = build_container_config(env_type, container_config or {}) or {}
-    sandbox_kwargs = {}
-    cpu, memory, disk = cc["container_cpu"], cc["container_memory"], cc["container_disk"]
-    if cpu > 0:
-        sandbox_kwargs["cpu"] = cpu
-    if memory > 0:
-        sandbox_kwargs["memory"] = memory
-    if disk > 0:
-        try:
-            import inspect
-            import modal
-            if "ephemeral_disk" in inspect.signature(modal.Sandbox.create).parameters:
-                sandbox_kwargs["ephemeral_disk"] = disk
-        except Exception:
-            pass
-    idle = _nonnegative_int(cc.get("container_idle_timeout"))
-    if idle:
-        sandbox_kwargs["idle_timeout"] = min(
-            max(idle, _nonnegative_int(cc.get("lifetime_seconds")) * 2), timeout)
-    state = _get_modal_backend_state(cc.get("modal_mode"))
-    selected = state.get("selected_backend")
-    if selected not in {"managed", "direct"}:
-        from terminal_backends.backends import _create_environment as backend_create
-        return backend_create(
-            env_type=env_type, image=image, cwd=cwd, timeout=timeout,
-            ssh_config=ssh_config, container_config=cc, local_config=local_config,
-            task_id=task_id, host_cwd=host_cwd, probe_only=probe_only)
-    cls = _ManagedModalEnvironment if selected == "managed" else _ModalEnvironment
-    return cls(image=image, cwd=cwd, timeout=timeout, modal_sandbox_kwargs=sandbox_kwargs,
-               persistent_filesystem=cc["container_persistent"], task_id=task_id)
-
-
-def _create_configured_env(config: dict[str, Any], env_type: str, *, image: str, cwd: str,
-                           timeout: int, task_id: str, host_cwd: Optional[str], local_config=None):
-    from terminal_backends.backends import _local_config_from_config, _ssh_config_from_config
-    if local_config is None and env_type == "local":
-        # Every caller (terminal tool, file tools, lazy bring-up) must honor
-        # TERMINAL_LOCAL_PERSISTENT, as upstream's shared creator does.
-        local_config = _local_config_from_config(config)
-    return _create_environment(
-        env_type=env_type, image=image, cwd=cwd, timeout=timeout,
-        ssh_config=_ssh_config_from_config(config) if env_type == "ssh" else None,
-        container_config=build_container_config(env_type, config), local_config=local_config,
-        task_id=task_id, host_cwd=host_cwd)
 
 
 def _safe_parse_import_env(name: str, default: Any, converter, type_label: str):
@@ -1030,7 +945,6 @@ def _get_env_config() -> dict[str, Any]:
         "container_memory": container_memory,
         "container_disk": container_disk,
         "container_persistent": _tenv_bool("TERMINAL_CONTAINER_PERSISTENT", "true"),
-        "container_idle_timeout": _nonnegative_int(_tenv("TERMINAL_CONTAINER_IDLE_TIMEOUT", "0")),
         "docker_volumes": docker_volumes,
         "docker_env": docker_env,
         "docker_run_as_host_user": _tenv_bool("TERMINAL_DOCKER_RUN_AS_HOST_USER", "false"),

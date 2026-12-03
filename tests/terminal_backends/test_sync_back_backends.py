@@ -7,7 +7,6 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
-from terminal_backends.environment import EnvironmentConnectionError
 from terminal_backends import ssh as ssh_env
 from terminal_backends import modal as modal_env
 from terminal_backends import daytona as daytona_env
@@ -112,15 +111,6 @@ class TestSSHBulkDownload:
         assert "ssh" in cmd_str
         assert "testuser@example.com" in cmd_str
 
-    def test_ssh_bulk_download_uses_bounded_timeout(self, ssh_mock_env, tmp_path):
-        """The download must be bounded and allow a full tree transfer."""
-        with patch.object(
-            subprocess, "run", return_value=subprocess.CompletedProcess([], 0),
-        ) as mock_run:
-            ssh_mock_env._ssh_bulk_download(tmp_path / "backup.tar")
-        timeout = mock_run.call_args.kwargs["timeout"]
-        assert 120 <= timeout <= ssh_env._BULK_UPLOAD_MAX_TIMEOUT
-
     def test_ssh_bulk_download_tolerates_only_socket_ignored_exit_2(self, ssh_mock_env, tmp_path):
         """Live sockets are excluded up front, and an rc=2 whose stderr is solely
         'socket ignored' lines (a socket not named *.sock) does not fail the transfer."""
@@ -131,47 +121,15 @@ class TestSSHBulkDownload:
         with patch.object(subprocess, "run", return_value=completed) as mock_run:
             ssh_mock_env._ssh_bulk_download(dest)  # must not raise
 
-        timeout = mock_run.call_args.kwargs.get("timeout")
-        assert timeout is not None
-        assert 120 <= timeout <= ssh_env._BULK_UPLOAD_MAX_TIMEOUT
         assert "--exclude='*.sock'" in " ".join(mock_run.call_args[0][0])
 
-    @pytest.mark.parametrize(
-        "stderr",
-        [
-            b"tar: cache.db: file changed as we read it",
-            b"tar: cache.db: file removed before we read it",
-        ],
-    )
-    def test_ssh_bulk_download_allows_concurrent_change_warning(self, ssh_mock_env, tmp_path, stderr):
-        """Exit 1 is valid only for a known live-tree warning."""
-        dest = tmp_path / "backup.tar"
-
-        with patch.object(
-            subprocess,
-            "run",
-            return_value=subprocess.CompletedProcess([], 1, stderr=stderr),
-        ):
-            ssh_mock_env._ssh_bulk_download(dest)
-
-    def test_ssh_bulk_download_rejects_other_exit_one_errors(self, ssh_mock_env, tmp_path):
-        """An unrelated tar error must trigger the sync-back retry path."""
-        dest = tmp_path / "backup.tar"
-
-        with patch.object(
-            subprocess,
-            "run",
-            return_value=subprocess.CompletedProcess([], 1, stderr=b"tar: permission denied"),
-        ):
-            with pytest.raises(EnvironmentConnectionError):
-                ssh_mock_env._ssh_bulk_download(dest)
     def test_ssh_bulk_download_still_fails_on_every_other_status(self, ssh_mock_env, tmp_path):
-        """rc=1 with an unrelated error; rc=2 with a real error beside the socket line, with no diagnostic at all, or
+        """rc=1; rc=2 with a real error beside the socket line, with no diagnostic at all, or
         with 'socket ignored' merely inside a filename — all still raise."""
         from terminal_backends.environment import EnvironmentConnectionError
         dest = tmp_path / "backup.tar"
         failures = (
-            subprocess.CompletedProcess([], 1, stderr=b"tar: home/testuser/.hermes/state.db: Cannot open: Permission denied"),
+            subprocess.CompletedProcess([], 1, stderr=b"tar: home/testuser/.hermes/state.db: file changed as we read it"),
             subprocess.CompletedProcess([], 2, stderr=(b"tar: home/testuser/.hermes/gateway.sock: socket ignored\n"
                                                       b"tar: home/testuser/.hermes/state.db: Cannot open: Permission denied\n")),
             subprocess.CompletedProcess([], 2, stderr=b"\n"),

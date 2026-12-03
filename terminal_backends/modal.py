@@ -7,7 +7,6 @@ import functools
 import io
 import itertools
 import logging
-import os
 import shlex
 import tarfile
 import threading
@@ -21,77 +20,11 @@ from hermes_constants import get_hermes_home, hermes_home_key
 from terminal_backends.environment import BaseEnvironment, _update_json_store
 from terminal_backends.environment_output import _ThreadedProcessHandle
 from terminal_backends.file_sync import (
-    FileSyncManager, iter_sync_files, quoted_mkdir_command, quoted_purge_command,
-    quoted_rm_command, synced_subtree_roots, unique_parent_dirs)
+    FileSyncManager, iter_sync_files, quoted_mkdir_command, quoted_rm_command, unique_parent_dirs)
 from terminal_backends.remote_common import bash_argv, ensure_lazy_dep
 from utils import read_json_or_empty
 
 logger = logging.getLogger(__name__)
-
-
-def _sandbox_supports(param: str) -> bool:
-    try:
-        import inspect
-        import modal
-        return param in inspect.signature(modal.Sandbox.create).parameters
-    except Exception:
-        return False
-
-
-_CANCEL_DIR = "/tmp/.hermes-cancel"
-_CANCEL_TIMEOUT_SECONDS = 20
-_cancel_id_counter = itertools.count()
-_PIDFILE_MAX_AGE_MINUTES = 720
-_CANCEL_SCRIPT = r"""
-pidfile="$1"
-waited=0
-while [ ! -s "$pidfile" ] && [ "$waited" -lt 20 ]; do
-  sleep 0.1
-  waited=$((waited+1))
-done
-[ -s "$pidfile" ] || { echo "cancelled=0"; exit 0; }
-read -r pid pgid < "$pidfile"
-rm -f "$pidfile" 2>/dev/null
-if [ -z "$pgid" ] && [ -n "$pid" ] && [ -d "/proc/$pid" ]; then
-  pgid=$(sed 's/^.*) //' "/proc/$pid/stat" 2>/dev/null | cut -d' ' -f3)
-fi
-[ -n "$pgid" ] && [ "$pgid" != "0" ] || pgid=""
-[ -n "$pgid" ] || [ -d "/proc/$pid" ] || { echo "cancelled=0"; exit 0; }
-collect_tree() {
-  echo "$1"
-  for d in /proc/[0-9]*; do
-    child=${d#/proc/}
-    [ "$child" = "$1" ] && continue
-    cppid=$(sed 's/^.*) //' "$d/stat" 2>/dev/null | cut -d' ' -f2)
-    [ "$cppid" = "$1" ] && collect_tree "$child"
-  done
-}
-targets=$([ -d "/proc/$pid" ] && collect_tree "$pid")
-for sig in TERM KILL; do
-  [ -n "$pgid" ] && kill -"$sig" -"$pgid" 2>/dev/null
-  for target in $targets; do kill -"$sig" "$target" 2>/dev/null; done
-  [ "$sig" = TERM ] && sleep 0.3
-done
-echo "cancelled=1"
-"""
-
-
-def _cancel_pidfile(command_id: str) -> str:
-    return f"{_CANCEL_DIR}/{command_id}"
-
-
-def _stale_pidfile_sweep() -> str:
-    return (
-        f"find {shlex.quote(_CANCEL_DIR)} -maxdepth 1 -type f "
-        f"-mmin +{_PIDFILE_MAX_AGE_MINUTES} -delete 2>/dev/null || true")
-
-
-def _cancellable_command(cmd_string: str, pidfile: str) -> str:
-    quoted = shlex.quote(pidfile)
-    return (
-        f"mkdir -p {shlex.quote(_CANCEL_DIR)} 2>/dev/null; {_stale_pidfile_sweep()}; "
-        f"echo \"$$ $(sed 's/^.*) //' /proc/$$/stat 2>/dev/null | cut -d' ' -f3)\" "
-        f"> {quoted} 2>/dev/null || true; {cmd_string}")
 
 def _snapshot_store() -> Path:
     # Resolved per call: the multiplexed gateway serves every profile from one process, so an
@@ -332,7 +265,7 @@ class _ClientBuildError(Exception):
 
 class ModalEnvironment(BaseEnvironment):
     """Modal cloud execution via native Modal sandboxes: spawn-per-call via _ThreadedProcessHandle
-    wrapping async SDK calls; cancellation signals only the running command."""
+    wrapping async SDK calls, cancel_fn wired to sandbox.terminate for interrupt support."""
 
     _stdin_mode = "payload"
     # The askpass prologue checks sudo ``-A`` support inside each command, so no capability probe
@@ -361,26 +294,7 @@ class ModalEnvironment(BaseEnvironment):
         home = hermes_home_key() if pair else ""
         ensure_lazy_dep("modal")
         import modal as _modal
-        credential_mounts = []
-        initial_credential_remote_paths: set[str] = set()
-        late_credential_remote_paths: set[str] = set()
-        try:
-            from terminal_backends.credential_files import get_credential_file_mounts
-            sync_roots = synced_subtree_roots("/root/.hermes")
-            for entry in get_credential_file_mounts():
-                remote_path = entry["container_path"]
-                if any(remote_path == root or remote_path.startswith(root + "/") for root in sync_roots):
-                    late_credential_remote_paths.add(remote_path)
-                    logger.warning("Modal: not mounting credential below sync root: %s", remote_path)
-                    continue
-                credential_mounts.append(
-                    _modal.Mount.from_local_file(entry["host_path"], remote_path=remote_path))
-                initial_credential_remote_paths.add(remote_path)
-        except Exception as e:
-            logger.debug("Modal: could not load credential file mounts: %s", e)
         self._worker.start()
-        self._initial_credential_remote_paths = initial_credential_remote_paths
-        self._late_credential_remote_paths = late_credential_remote_paths
 
         def _create(image_spec: Any) -> None:
             async def _create_sandbox():
@@ -393,18 +307,6 @@ class ModalEnvironment(BaseEnvironment):
                     client = None
                 app = await _modal.App.lookup.aio("hermes-agent", create_if_missing=True, client=client)
                 create_kwargs = dict(modal_sandbox_kwargs or {})
-                if credential_mounts:
-                    create_kwargs["mounts"] = list(create_kwargs.pop("mounts", [])) + credential_mounts
-                if "idle_timeout" not in create_kwargs:
-                    try:
-                        idle = max(0, int(os.getenv("TERMINAL_CONTAINER_IDLE_TIMEOUT", "0")))
-                    except (TypeError, ValueError):
-                        idle = 0
-                    if idle:
-                        hard_lifetime = int(create_kwargs.get("timeout", 3600))
-                        create_kwargs["idle_timeout"] = min(max(idle, 600), hard_lifetime)
-                if create_kwargs.get("idle_timeout") and not _sandbox_supports("idle_timeout"):
-                    create_kwargs.pop("idle_timeout")
                 sandbox = await _modal.Sandbox.create.aio(
                     "sleep", "infinity", image=image_spec, app=app, client=client,
                     timeout=int(create_kwargs.pop("timeout", 3600)), **create_kwargs)
@@ -421,32 +323,23 @@ class ModalEnvironment(BaseEnvironment):
                 logger.warning("Modal: failed to restore snapshot %s, retrying with base image: %s",
                                restored_snapshot_id[:20], exc)
                 _delete_direct_snapshot(self._task_id, restored_snapshot_id)
-                restored_snapshot_id = None
                 _create(_resolve_modal_image(image))
             else:
                 if restored_snapshot_id and restored_from_legacy_key:
                     _store_direct_snapshot(self._task_id, restored_snapshot_id)
         except BaseException as exc:
             _abandon_client_flights(self._worker._loop)
-            self._terminate_sandbox_quietly()  # fork: never leak a half-created sandbox
             self._worker.stop()
             if isinstance(exc, _ClientBuildError):  # the base-image retry's own client build failed
                 raise exc.cause from None
             raise
         logger.info("Modal: sandbox created (task=%s)", self._task_id)
-        try:
-            if restored_snapshot_id:
-                self._purge_synced_subtrees()
-            self._sync_manager = FileSyncManager(
-                get_files_fn=lambda: iter_sync_files("/root/.hermes"),
-                upload_fn=self._modal_upload, delete_fn=self._modal_delete,
-                bulk_upload_fn=self._modal_bulk_upload, bulk_download_fn=self._modal_bulk_download)
-            self._sync_manager.sync(force=True, raise_on_error=True)
-            self.init_session()
-        except Exception:
-            self._terminate_sandbox_quietly()
-            self._worker.stop()
-            raise
+        self._sync_manager = FileSyncManager(
+            get_files_fn=lambda: iter_sync_files("/root/.hermes"),
+            upload_fn=self._modal_upload, delete_fn=self._modal_delete,
+            bulk_upload_fn=self._modal_bulk_upload, bulk_download_fn=self._modal_bulk_download)
+        self._sync_manager.sync(force=True)
+        self.init_session()
 
     def _exec(self, cmd: str, *, timeout: int, stdin: str | None = None, fail_label: str | None = None,
               capture: bool = False):
@@ -488,90 +381,21 @@ class ModalEnvironment(BaseEnvironment):
         data = self._exec("tar cf - --exclude='*.sock' -C / root/.hermes", timeout=120, fail_label="bulk download", capture=True)
         dest.write_bytes(data.encode() if isinstance(data, str) else data)
 
-    def _terminate_sandbox_quietly(self) -> None:
-        sandbox = self._sandbox
-        if sandbox is None:
-            return
-        try:
-            self._worker.run_coroutine(sandbox.terminate.aio(), timeout=30)
-        except Exception as exc:
-            logger.warning("Modal: could not terminate sandbox after failure: %s", exc)
-        finally:
-            self._sandbox = None
-
-    def _purge_synced_subtrees(self) -> None:
-        self._exec(
-            quoted_purge_command("/root/.hermes"), timeout=30,
-            fail_label="sync-owned subtree purge")
-
     def _modal_delete(self, remote_paths: list[str]) -> None:
         self._exec(quoted_rm_command(remote_paths), timeout=15)
 
-    def _remove_late_credential_files(self) -> None:
-        # An environment rebuilt without __init__ (teardown helpers) mounted no late credential.
-        late = getattr(self, "_late_credential_remote_paths", None)
-        if late:
-            self._exec(
-                quoted_rm_command(sorted(late)),
-                timeout=30, fail_label="late credential removal")
-
     def _before_execute(self) -> None:
-        try:
-            from terminal_backends.credential_files import get_credential_file_mounts
-            self._late_credential_remote_paths.update(
-                entry["container_path"] for entry in get_credential_file_mounts()
-                if entry["container_path"] not in self._initial_credential_remote_paths)
-        except Exception as exc:
-            logger.debug("Modal: could not track late credential mounts: %s", exc)
         self._sync_manager.sync()  # rate-limited internally
 
     def _run_bash(self, cmd_string: str, *, login: bool = False, timeout: int = 120, stdin_data: str | None = None):
         sandbox, worker = self._sandbox, self._worker
-        if sandbox is None:
-            raise RuntimeError("Modal sandbox is not initialized")
-        pidfile = _cancel_pidfile(f"{id(self):x}-{next(_cancel_id_counter)}")
-        tagged_command = _cancellable_command(cmd_string, pidfile)
-        execution_lock = threading.Lock()
-        execution_started = False
-        cancel_requested = False
-        cancel_dispatched = False
-
-        async def _do_cancel():
-            process = await sandbox.exec.aio(
-                "bash", "-c", _CANCEL_SCRIPT, "--", pidfile,
-                timeout=_CANCEL_TIMEOUT_SECONDS)
-            await process.wait.aio()
-
-        def _claim_cancel_dispatch() -> bool:
-            nonlocal cancel_dispatched
-            with execution_lock:
-                if not execution_started or cancel_dispatched:
-                    return False
-                cancel_dispatched = True
-                return True
 
         def cancel():
-            nonlocal cancel_requested
-            with execution_lock:
-                cancel_requested = True
-            if _claim_cancel_dispatch():
-                try:
-                    worker.run_coroutine(_do_cancel(), timeout=_CANCEL_TIMEOUT_SECONDS + 10)
-                except Exception as exc:
-                    logger.warning("Modal: could not cancel remote command: %s", exc)
+            worker.run_coroutine(sandbox.terminate.aio(), timeout=15)
 
         def exec_fn() -> tuple[str, int]:
             async def _do():
-                nonlocal execution_started
-                process = await sandbox.exec.aio(*bash_argv(tagged_command, login), timeout=timeout)
-                with execution_lock:
-                    execution_started = True
-                    pending_cancel = cancel_requested
-                if pending_cancel and _claim_cancel_dispatch():
-                    try:
-                        await _do_cancel()
-                    except Exception as exc:
-                        logger.warning("Modal: could not cancel remote command: %s", exc)
+                process = await sandbox.exec.aio(*bash_argv(cmd_string, login), timeout=timeout)
                 if stdin_data is not None:
                     await _stream_stdin(process, stdin_data, self._STDIN_CHUNK_SIZE)
                 stdout = _as_text(await process.stdout.read.aio())
@@ -592,21 +416,14 @@ class ModalEnvironment(BaseEnvironment):
             except Exception as e:  # still snapshot (if persistent) and terminate below
                 logger.warning("Modal: sync_back failed: %s", e, exc_info=True)
         if self._persistent:
-            credentials_removed = True
-            try:
-                self._remove_late_credential_files()
-            except Exception as exc:
-                credentials_removed = False
-                logger.warning("Modal: refusing to snapshot unsanitized credentials: %s", exc)
             async def _snapshot():
+                # ttl=None: the SDK default (30 days) would silently expire an idle
+                # persistent sandbox's snapshot; Hermes owns its lifetime.
                 return (await self._sandbox.snapshot_filesystem.aio(ttl=None)).object_id
-            if credentials_removed:
-                try:
-                    snapshot_id = self._worker.run_coroutine(_snapshot(), timeout=60)
-                except Exception:
-                    snapshot_id = None  # snapshot errors are non-fatal; sandbox still terminates
-            else:
-                snapshot_id = None
+            try:
+                snapshot_id = self._worker.run_coroutine(_snapshot(), timeout=60)
+            except Exception:
+                snapshot_id = None  # snapshot errors are non-fatal; the sandbox is still terminated
             if snapshot_id:
                 try:
                     _store_direct_snapshot(self._task_id, snapshot_id)

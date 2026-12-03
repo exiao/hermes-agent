@@ -18,28 +18,6 @@ def test_terminal_env_config_reads_docker_network_toggle(monkeypatch):
     assert config["docker_network"] is False
 
 
-def test_container_config_carries_docker_network(monkeypatch):
-    """A container_config with docker_run_as_host_user must carry docker_network.
-
-    Otherwise that code path silently falls back to networked containers while
-    the terminal path honors the lockdown (the probe/exec asymmetry reported on
-    issue #46358).
-
-    Previously asserted by parsing each sibling module's source for inline
-    dicts. All callers now share ``build_container_config``, so the invariant
-    is checked once against the real value the toggle produces.
-    """
-    monkeypatch.setenv("TERMINAL_DOCKER_NETWORK", "false")
-    config = terminal_tool._get_env_config()
-
-    from terminal_backends.backends import _container_config_from_config
-
-    cc = _container_config_from_config(config)
-
-    assert "docker_run_as_host_user" in cc
-    assert cc["docker_network"] is False
-
-
 def test_every_sandbox_creator_passes_the_full_container_config(monkeypatch):
     """The terminal tool, execute_code and the prompt backend-probe must hand ``_create_environment``
     the SAME container_config keys. Each used to keep a private (key, default) table and drifted:

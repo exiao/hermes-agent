@@ -500,14 +500,8 @@ class _ThreadedProcessHandle:
                     os.write(self._write_fd, output.encode("utf-8", errors="replace"))
                 except OSError:
                     pass
-            except Exception as exc:
-                # Surface the SDK/transport failure in stdout instead of a bare exit 1 (#152).
+            except Exception:
                 self._returncode = 1
-                try:
-                    os.write(self._write_fd,
-                             f"[backend error] {type(exc).__name__}: {exc}".encode("utf-8", errors="replace"))
-                except OSError:
-                    pass
             finally:
                 try:
                     os.close(self._write_fd)

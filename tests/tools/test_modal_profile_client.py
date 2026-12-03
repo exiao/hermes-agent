@@ -48,11 +48,8 @@ def modal_sdk(monkeypatch):
     monkeypatch.setattr(modal_env, "ensure_lazy_dep", lambda extra: None)
     monkeypatch.setattr(modal_env, "_profile_clients", {})
     monkeypatch.setattr(modal_env, "FileSyncManager", lambda **_kw: types.SimpleNamespace(
-        sync=lambda force=False, raise_on_error=False: None, sync_back=lambda: None))
+        sync=lambda force=False: None, sync_back=lambda: None))
     monkeypatch.setattr(modal_env.ModalEnvironment, "init_session", lambda self: None)
-    # Fork: a restored snapshot purges its sync-owned subtrees through sandbox.exec, which this SDK
-    # stand-in does not model (covered by tests/terminal_backends/test_modal_snapshot_isolation.py).
-    monkeypatch.setattr(modal_env.ModalEnvironment, "_purge_synced_subtrees", lambda self: None)
     return modal_env, calls
 
 

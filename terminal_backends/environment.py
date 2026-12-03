@@ -9,7 +9,6 @@ or a temp file (local). Cohesive pieces live in sibling modules (``base_output``
 
 import contextvars
 import hashlib
-import inspect
 import logging
 import os
 import shlex
@@ -423,13 +422,9 @@ class BaseEnvironment(LongLivedProcessMixin, ABC):
     def _snapshot_excluded_passthrough_names(self) -> tuple[str, ...]:
         """Profile-scoped names that must not persist in the snapshot. Monotonic for the
         environment lifetime: an allowlist can be cleared after a value was captured, and
-        retaining the exclusion keeps that old value from leaking to a later profile.
-
-        The delegate_task child marker always rides the save/restore set: a snapshot
-        (own or seeded) that captured it must never re-assert it on a parent command (#180)."""
-        self._snapshot_passthrough_names.add("HERMES_DELEGATED_CHILD_CONTEXT")
+        retaining the exclusion keeps that old value from leaking to a later profile."""
         if not self._profile_scoped_passthrough:
-            return tuple(sorted(self._snapshot_passthrough_names))
+            return ()
         try:
             from agent.secret_scope import is_multiplex_active
             if is_multiplex_active():
@@ -841,17 +836,10 @@ class BaseEnvironment(LongLivedProcessMixin, ABC):
                 trailing_markers=(self._pipe_marker, self._cwd_marker), watch=_SUDO_WATCH)
             output_holder.append(output)
             try:
-                # Signature-tolerant: plugin/fork backends may override _wait_for_process
-                # without the newer watch_interrupt_tid/output kwargs.
-                wait_kwargs = {"timeout": effective_timeout, "bounded_capture": bounded_capture}
-                params = inspect.signature(self._wait_for_process).parameters
-                accepts_kwargs = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
-                for name, value in (("watch_interrupt_tid", parent_tid), ("output", output)):
-                    if name in params or accepts_kwargs:
-                        wait_kwargs[name] = value
-                if yield_handler is not None:
-                    wait_kwargs["yield_handler"] = yield_handler
-                return self._wait_for_process(spawned, **wait_kwargs)
+                return self._wait_for_process(
+                    spawned, timeout=effective_timeout, bounded_capture=bounded_capture,
+                    watch_interrupt_tid=parent_tid, output=output,
+                    **({"yield_handler": yield_handler} if yield_handler is not None else {}))
             finally:
                 with _live_foreground_cond:
                     _live_foreground.pop(id(spawned), None)

@@ -25,13 +25,6 @@ def home(tmp_path, monkeypatch):
     return tmp_path
 
 
-def _fork_ssh_visible(visible: str) -> str:
-    """Fork (#272): SSH syncs each profile into its own remote root, ``~/.hermes/profiles/<sha256(home key)>``
-    (``SSHEnvironment._remote_hermes_home``), so the path the sandbox reads is under that root, not ``~/.hermes``."""
-    from terminal_backends.credential_files import _ssh_profile_remote_hermes_home
-    return visible.replace("~/.hermes", _ssh_profile_remote_hermes_home(), 1)
-
-
 def _compressor(db=None):
     with patch("agent.context_compressor.get_model_context_length", return_value=1_000_000):
         c = ContextCompressor(model="test", quiet_mode=True, protect_first_n=2, protect_last_n=4,
@@ -238,4 +231,4 @@ def test_compaction_on_a_synced_backend_names_the_remote_archive(home, monkeypat
     replacement = [{"role": "tool", "content": "shorter"}]
     rows, written, reverted = archive_compaction_drops(original, replacement, "s1")
     assert (len(written), reverted) == (1, 0)
-    assert f"full result: {_fork_ssh_visible('~/.hermes/cache/pruned/')}" in rows[0]["content"]
+    assert "full result: ~/.hermes/cache/pruned/" in rows[0]["content"]

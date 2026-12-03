@@ -143,7 +143,7 @@ _TOOL_STUBS = {
         '"""Targeted find-and-replace (path + old_string + new_string) or a V4A multi-file patch (patch alone). Returns dict with status."""',
         '{"path": path, "old_string": old_string, "new_string": new_string, "replace_all": replace_all, "mode": mode, "patch": patch, "cross_profile": cross_profile}'),
     "terminal": ("command: str, timeout: int = None, workdir: str = None",
-        '"""Run a shell command (foreground only).\n\n    Returns a dict. Always present: "output" (str) and "exit_code" (int).\n    Sometimes present: "error", "traceback", "status", "cwd".\n\n    ALWAYS CHECK exit_code, NOT just output. When a command is rejected\n    BEFORE it runs (shell guard, lifecycle guard, unavailable backend),\n    "output" is an EMPTY STRING, exit_code is -1, and the real reason is in\n    "error"/"traceback". Reading only "output" makes a hard failure look\n    like a command that succeeded and printed nothing."""',
+        '"""Run a shell command (foreground only). Returns dict with "output" and "exit_code"."""',
         '{"command": command, "timeout": timeout, "workdir": workdir}'),
 }
 
@@ -410,14 +410,12 @@ def _call(tool_name, args):
 def _get_or_create_env(task_id: str):
     """``(env, env_type)`` — the environment the terminal/file tools share for *task_id*, created on
     first use (same double-checked per-task lock pattern as file_tools._get_file_ops)."""
-    # Fork: _create_environment comes from tools.terminal_tool (Modal idle-timeout wrapper) and
-    # build_container_config keeps every container key (incl. container_idle_timeout).
-    from terminal_backends.backends import _local_config_from_config, _ssh_config_from_config
+    from terminal_backends.backends import (_container_config_from_config, _create_environment,
+                                              _local_config_from_config, _ssh_config_from_config)
     from tools.terminal_tool import (
-        _active_environments, _env_lock, _get_env_config, _last_activity, _create_environment,
+        _active_environments, _env_lock, _get_env_config, _last_activity,
         _start_cleanup_thread, _creation_locks, _creation_locks_lock, _task_env_overrides,
         _resolve_container_task_id, _resolve_task_host_cwd, _is_container_backend, _select_image,
-        build_container_config,
     )
     effective_task_id = _resolve_container_task_id(task_id)
     from terminal_backends.hosted_scope import admit_env
@@ -443,7 +441,7 @@ def _get_or_create_env(task_id: str):
         if _is_container_backend(env_type):
             # Shared shaper: execute_code's own key subset dropped docker_extra_args / docker_forward_env /
             # docker_env, so a sandbox created from this path lost the operator's configured settings.
-            container_config = build_container_config(env_type, config)
+            container_config = _container_config_from_config(config)
         logger.info("Creating new %s environment for execute_code task %s...",
                      env_type, effective_task_id[:8])
         env = _create_environment(

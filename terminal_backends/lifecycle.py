@@ -30,12 +30,18 @@ def _create_configured_env(
     config: dict[str, Any], env_type: str, *, image: str, cwd: str, timeout: int,
     task_id: str, host_cwd: Optional[str],
 ):
-    """Fork: one creation path for every caller, so the container keys and Modal idle formula
-    in ``tools.terminal_tool._create_configured_env`` apply to lazy bring-up too."""
-    from tools.terminal_tool import _create_configured_env as create
-    return create(
-        config, env_type, image=image, cwd=cwd, timeout=timeout, task_id=task_id, host_cwd=host_cwd,
+    """``_create_environment`` with the ssh/local/container kwargs shaped from *config*
+    (shared by the terminal tool, the file tools and the lazy :func:`ensure_task_env` bring-up)."""
+    from terminal_backends.backends import _create_environment
+    from terminal_backends.config import _is_container_backend
+    return _create_environment(
+        env_type=env_type, image=image, cwd=cwd, timeout=timeout,
+        ssh_config=_ssh_config_from_config(config) if env_type == "ssh" else None,
+        container_config=(
+            _container_config_from_config(config) if _is_container_backend(env_type) else None
+        ),
         local_config=_local_config_from_config(config) if env_type == "local" else None,
+        task_id=task_id, host_cwd=host_cwd,
     )
 
 
@@ -245,9 +251,8 @@ def ensure_task_env(task_id: Optional[str] = None):
     """
     from tools.terminal_tool import (
         _active_environments, _creation_locks, _creation_locks_lock, _env_lock,
-        _get_env_config, _is_container_backend, _is_unusable_container_cwd,
-        _last_activity, _resolve_container_task_id, _resolve_task_host_cwd,
-        _select_image, _start_cleanup_thread, get_session_cwd, resolve_task_overrides,
+        _get_env_config, _last_activity, _resolve_container_task_id,
+        _resolve_task_host_cwd, _select_image, _start_cleanup_thread, resolve_task_overrides,
     )
     config = _get_env_config()
     env_type = config["env_type"]
@@ -273,18 +278,11 @@ def ensure_task_env(task_id: Optional[str] = None):
         existing = get_active_env(effective_task_id)
         if existing is not None:
             return existing
-        # Fork: start in the session's cwd (task override > session cwd > config), and never
-        # hand a container backend a host-only path it cannot cd into.
-        overrides = resolve_task_overrides(task_id)
-        cwd = overrides.get("cwd") or get_session_cwd(task_id) or config["cwd"]
-        host_cwd = _resolve_task_host_cwd(config, task_id)
-        if _is_container_backend(env_type) and _is_unusable_container_cwd(cwd):
-            cwd = "/workspace" if host_cwd else config["cwd"]
         try:
             new_env = _create_configured_env(
-                config, env_type, image=image, cwd=cwd,
+                config, env_type, image=image, cwd=config["cwd"],
                 timeout=config["timeout"], task_id=effective_task_id,
-                host_cwd=host_cwd,
+                host_cwd=_resolve_task_host_cwd(config, task_id),
             )
         except Exception as exc:
             logger.warning(

@@ -89,9 +89,7 @@ def _unscoped_profile_secrets() -> dict:
         try:
             from agent.secret_scope import build_profile_secret_scope
             from hermes_constants import get_hermes_home
-            # The live env is consulted before this fallback; a cached copy of it would revive a
-            # credential unset since (fork's process-env layer), so leave it out of the cache.
-            _UNSCOPED_PROFILE_SECRETS = dict(build_profile_secret_scope(get_hermes_home(), include_process_env=False))
+            _UNSCOPED_PROFILE_SECRETS = dict(build_profile_secret_scope(get_hermes_home()))
         except Exception:
             logger.warning(
                 "Could not build the profile secret scope; externally managed credentials will not be "

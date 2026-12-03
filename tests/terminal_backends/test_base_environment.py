@@ -12,21 +12,7 @@ import pytest
 
 from terminal_backends import sudo as terminal_tool_sudo
 from terminal_backends.environment import BaseEnvironment
-from terminal_backends.environment_output import _BoundedOutputCollector, _ThreadedProcessHandle
-from utils import read_json_or_empty
-
-
-def test_snapshot_store_reads_dict_and_tolerates_missing_or_damaged_file(tmp_path):
-    # Upstream replaced the fork's ``_load_json_store`` with ``utils.read_json_or_empty``;
-    # keep the fork's tolerance contract pinned on the helper the snapshot store now uses.
-    path = tmp_path / "snapshots.json"
-    assert read_json_or_empty(path) == {}
-    path.write_text('{"task": "snapshot"}', encoding="utf-8")
-    assert read_json_or_empty(path) == {"task": "snapshot"}
-    path.write_text('["not a mapping"]', encoding="utf-8")
-    assert read_json_or_empty(path) == {}
-    path.write_text("{bad json", encoding="utf-8")
-    assert read_json_or_empty(path) == {}
+from terminal_backends.environment_output import _BoundedOutputCollector
 
 
 class _TestableEnv(BaseEnvironment):
@@ -317,45 +303,6 @@ class TestExtractCwdFromOutput:
 
 
 class TestEmbedStdinHeredoc:
-    def test_heredoc_delivers_body_to_the_command(self):
-        """Assert the behavior (body reaches the command), not the string shape.
-
-        The old form asserted ``startswith("cat << '")``, which froze the
-        exact wrapper text and passed while the heredoc was attached to the
-        WRONG command in a multi-command sequence.
-        """
-        import subprocess
-
-        result = BaseEnvironment._embed_stdin_heredoc("cat", "hello world")
-
-        assert "hello world" in result
-        assert "HERMES_STDIN_" in result
-        proc = subprocess.run(
-            ["bash", "-c", result], stdin=subprocess.DEVNULL,
-            capture_output=True, text=True, timeout=30,
-            check=False,
-        )
-        assert proc.returncode == 0, proc.stderr
-        assert proc.stdout.startswith("hello world")
-
-    def test_body_goes_to_the_stdin_reader_not_the_last_command(self):
-        """A redirect binds to one command; the wrapper must cover them all."""
-        import subprocess
-        import tempfile
-        from pathlib import Path
-
-        with tempfile.TemporaryDirectory() as d:
-            target = Path(d) / "out.txt"
-            # `cat` is NOT the final command, mirroring _atomic_write.
-            script = f"cat > {target}; true"
-            wrapped = BaseEnvironment._embed_stdin_heredoc(script, "payload\n")
-            proc = subprocess.run(
-                ["bash", "-c", wrapped], stdin=subprocess.DEVNULL,
-                capture_output=True, text=True, timeout=30,
-                check=False,
-            )
-            assert proc.returncode == 0, proc.stderr
-            assert target.read_text().startswith("payload\n")
 
     def test_unique_delimiter_each_call(self):
         r1 = BaseEnvironment._embed_stdin_heredoc("cat", "data")
@@ -449,54 +396,6 @@ class TestCwdMarker:
         assert env1._cwd_marker != env2._cwd_marker
 
 
-class TestThreadedProcessHandleBackendErrors:
-    """A backend/transport failure must be VISIBLE to the caller.
-
-    Regression: SDK-backed environments (Modal, Daytona) run commands through
-    ``_ThreadedProcessHandle``. When ``exec_fn`` raised (sandbox died, connection
-    reset, coroutine timeout) the handle recorded exit code 1 and wrote NOTHING
-    to stdout, so the agent saw a bare "exit 1" with empty output and could not
-    distinguish a dead backend from a command that legitimately failed. Modal
-    lanes responded by parking tasks and asking a human to "reset the execution
-    backend", even though the same task succeeded on a later retry.
-    """
-
-    def test_backend_exception_is_written_to_stdout(self):
-        def boom():
-            raise RuntimeError("modal sandbox died: connection reset")
-
-        handle = _ThreadedProcessHandle(boom)
-        handle.wait(timeout=5)
-        output = handle.stdout.read()
-
-        assert handle.returncode == 1
-        # The whole point: output is no longer empty and names the real cause.
-        assert output != ""
-        assert "RuntimeError" in output
-        assert "modal sandbox died" in output
-
-    def test_successful_command_output_is_unchanged(self):
-        def ok():
-            return ("hello world\n", 0)
-
-        handle = _ThreadedProcessHandle(ok)
-        handle.wait(timeout=5)
-
-        assert handle.returncode == 0
-        assert handle.stdout.read() == "hello world\n"
-
-    def test_genuine_nonzero_exit_is_not_annotated(self):
-        """A real command that fails must NOT be relabelled as a backend error."""
-        def failing_command():
-            return ("ls: no such file\n", 2)
-
-        handle = _ThreadedProcessHandle(failing_command)
-        handle.wait(timeout=5)
-        output = handle.stdout.read()
-
-        assert handle.returncode == 2
-        assert output == "ls: no such file\n"
-        assert "backend error" not in output
 class TestSanitizeTaskIdForPath:
     """sanitize_task_id_for_path must yield mountable, collision-free segments.
 
@@ -560,37 +459,3 @@ class TestSanitizeTaskIdForPath:
         )
         target.mkdir(parents=True)
         assert target.is_dir()
-
-
-class TestForkSnapshotAndWaitContracts:
-    """Fork contracts ported onto upstream's split BaseEnvironment."""
-
-    def test_delegation_marker_always_rides_the_passthrough_save_restore(self):
-        env = _TestableEnv()
-        env._profile_scoped_passthrough = False
-        assert "HERMES_DELEGATED_CHILD_CONTEXT" in env._snapshot_excluded_passthrough_names()
-        wrapped = env._wrap_command("true", "/tmp")
-        assert "_HERMES_RUNTIME_PASSTHROUGH_HERMES_DELEGATED_CHILD_CONTEXT_PRESENT" in wrapped
-
-    def test_execute_tolerates_a_legacy_wait_for_process_signature(self):
-        """An override without watch_interrupt_tid/output must not TypeError."""
-        seen = {}
-
-        class _LegacyWaitEnv(_TestableEnv):
-            def _wait_for_process(self, proc, timeout=120, *, bounded_capture=False):
-                seen["kwargs"] = {"timeout": timeout, "bounded_capture": bounded_capture}
-                return {"output": "", "returncode": 0}
-
-        env = _LegacyWaitEnv()
-
-        def run_bash(cmd, *, login=False, timeout=120, stdin_data=None):
-            mock = MagicMock()
-            mock.poll.return_value = 0
-            mock.returncode = 0
-            mock.stdout = iter([])
-            return mock
-
-        env._run_bash = run_bash
-        env._snapshot_ready = True
-        env.execute("echo hi")
-        assert "kwargs" in seen

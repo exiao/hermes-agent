@@ -479,13 +479,6 @@ def _stage_outside_workspace(tmp_path: Path, monkeypatch, name: str, subdir: str
     return hermes_home / subdir / name
 
 
-def _fork_ssh_visible(visible: str) -> str:
-    """Fork (#272): SSH syncs each profile into its own remote root, ``~/.hermes/profiles/<sha256(home key)>``
-    (``SSHEnvironment._remote_hermes_home``), so the path the sandbox reads is under that root, not ``~/.hermes``."""
-    from terminal_backends.credential_files import _ssh_profile_remote_hermes_home
-    return visible.replace("~/.hermes", _ssh_profile_remote_hermes_home(), 1)
-
-
 def test_ssh_backend_staged_text_attachment_still_expands(tmp_path: Path, monkeypatch):
     """The gateway owns the bytes, so the ref must inline them, not refuse the path."""
     from agent.context_references import format_reference_value, preprocess_context_references
@@ -523,7 +516,7 @@ def test_ssh_backend_staged_binary_attachment_points_at_the_synced_remote_path(t
 
     assert result.expanded
     assert "binary file, not inlined" in result.message
-    assert _fork_ssh_visible("~/.hermes/attachments/archive.zip") in result.message
+    assert "~/.hermes/attachments/archive.zip" in result.message
 
 
 def test_ref_outside_workspace_and_staging_dirs_is_still_refused(tmp_path: Path, monkeypatch):

@@ -13,8 +13,6 @@ cross-source conflict warnings, and provenance. Startup entry point:
 from __future__ import annotations
 
 import concurrent.futures
-import contextvars
-import inspect
 import logging
 import os
 import threading
@@ -207,8 +205,7 @@ def _reset_registry_for_tests() -> None:
 
 
 def _fetch_with_timeout(source: SecretSource, cfg: dict, home_path: Path,
-                        environ: MutableMapping[str, str], *, scoped: bool = False,
-                        fetch_environ: Optional[MutableMapping[str, str]] = None) -> FetchResult:
+                        environ: MutableMapping[str, str]) -> FetchResult:
     """Run source.fetch() under a wall-clock budget; never raises.
 
     A worker thread enforces the budget: a source that blows it is reported as
@@ -218,25 +215,14 @@ def _fetch_with_timeout(source: SecretSource, cfg: dict, home_path: Path,
     timeout = source.fetch_timeout_seconds(cfg)
     executor = concurrent.futures.ThreadPoolExecutor(max_workers=1, thread_name_prefix=f"secret-src-{source.name}")
     try:
-        fetch_params = inspect.signature(source.fetch).parameters
-        is_builtin = _SOURCE_ORIGINS.get(source.name) == "builtin"
-        if scoped and not is_builtin and "environ" not in fetch_params:
-            return FetchResult().fail(
-                f"secret source '{source.name}' cannot consume a scoped "
-                "credential environment; skipped to prevent cross-profile leakage",
-                ErrorKind.NOT_CONFIGURED,
-            )
-
         def _fetch() -> FetchResult:
             token = set_source_environment(environ)
             try:
-                if "environ" in fetch_params:
-                    return source.fetch(cfg, home_path, environ=fetch_environ)
                 return source.fetch(cfg, home_path)
             finally:
                 reset_source_environment(token)
 
-        future = executor.submit(contextvars.copy_context().run, _fetch)
+        future = executor.submit(_fetch)
         try:
             result = future.result(timeout=timeout)
         except concurrent.futures.TimeoutError:
@@ -388,8 +374,7 @@ def overrides_existing(var: str, override: bool, preserve: frozenset) -> bool:
 
 
 def apply_all(secrets_cfg: dict, home_path: Path,
-              environ: Optional[MutableMapping[str, str]] = None,
-              *, scoped: bool = False) -> ApplyReport:
+              environ: Optional[MutableMapping[str, str]] = None) -> ApplyReport:
     """Fetch from every enabled source and apply the merged result to ``environ``
     (default ``os.environ``).
 
@@ -425,14 +410,7 @@ def apply_all(secrets_cfg: dict, home_path: Path,
     protected: dict[str, str] = {}  # var → source that protects it
     for source in ordered:
         cfg = _section(secrets_cfg, source.name)
-        result = _fetch_with_timeout(
-            source,
-            cfg,
-            home_path,
-            env,
-            scoped=scoped,
-            fetch_environ=environ,
-        )
+        result = _fetch_with_timeout(source, cfg, home_path, env)
         fetches.append((source, cfg, result))
         try:
             for var in source.protected_env_vars(cfg):

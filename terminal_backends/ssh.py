@@ -1,9 +1,7 @@
-
 """SSH remote execution environment with ControlMaster connection persistence."""
 
 import contextlib
 import hashlib
-import json
 import logging
 import os
 import shlex
@@ -14,7 +12,7 @@ import tempfile
 from pathlib import Path
 from typing import Iterable
 
-from hermes_constants import hermes_home_key, socket_safe_tmpdir
+from hermes_constants import socket_safe_tmpdir
 from terminal_backends.environment import BaseEnvironment, EnvironmentConnectionError
 from terminal_backends.environment_output import _popen_bash
 from terminal_backends.file_sync import (
@@ -24,43 +22,6 @@ from terminal_backends.remote_common import (
 from utils.spill_safety import ensure_owned_private_dir
 
 logger = logging.getLogger(__name__)
-
-_TAR_CONCURRENT_CHANGE_WARNINGS = (
-    "file changed as we read it", "file removed before we read it")
-_TAR_SUMMARY_SUFFIXES = (
-    "exiting with failure status due to previous errors", "error exit delayed from previous errors.")
-_BULK_UPLOAD_MIN_TIMEOUT = 120
-_BULK_UPLOAD_MAX_TIMEOUT = 1800
-_BULK_UPLOAD_BYTES_PER_SEC = 2_000_000
-_SYNC_BACK_EXCLUDE_DIRS = ("venvs",)
-# The manifest is controller-side bookkeeping that this environment WRITES to the
-# remote; pulling it back is never wanted. It has no pushed hash, so
-# _infer_host_path() would map it by remote-root prefix and drop a
-# ".sync-manifest.json" into $HERMES_HOME on every cleanup — creating an internal
-# artifact on the controller, or overwriting a user file of that name. The
-# mktemp siblings (.sync-manifest.XXXXXX) are excluded for the same reason.
-_SYNC_BACK_EXCLUDE_GLOBS = (".sync-manifest.json", ".sync-manifest.*", "*.sock")
-
-
-def _tar_stderr_is_only_concurrent_change(stderr: str) -> bool:
-    lines = [line.strip() for line in stderr.splitlines() if line.strip()]
-    if not lines:
-        return False
-    return all(
-        line.lower().endswith(_TAR_SUMMARY_SUFFIXES)
-        or any(warning in line.lower() for warning in _TAR_CONCURRENT_CHANGE_WARNINGS)
-        for line in lines)
-
-
-def _bulk_upload_timeout(files: list[tuple[str, str]]) -> int:
-    total = 0
-    for host_path, _ in files:
-        try:
-            total += os.path.getsize(host_path)
-        except OSError:
-            pass
-    return min(int(total / _BULK_UPLOAD_BYTES_PER_SEC) + _BULK_UPLOAD_MIN_TIMEOUT,
-               _BULK_UPLOAD_MAX_TIMEOUT)
 
 # Windows OpenSSH has no Unix-socket ControlMaster: ControlPath/ControlMaster options
 # fail the connection outright ('getsockname failed: Not a socket'). Skip multiplexing there.
@@ -144,20 +105,6 @@ class SSHEnvironment(BaseEnvironment):
     # the host and the next execute() reconnects, so its poller still collects the real exit.
     cleanup_stops_processes = False
 
-    def _additional_profile_scoped_passthrough_names(self) -> tuple[str, ...]:
-        """Keep HERMES_HOME out of the session snapshot.
-
-        ``_run_bash`` exports the profile-scoped value ahead of every command,
-        but the snapshot is sourced FIRST by ``_wrap_command``. A remote login
-        profile that exports its own ``HERMES_HOME`` (or an earlier command
-        that persisted one) would otherwise be captured once and then win on
-        every later command, pointing the agent at the unscoped shared tree
-        while files sync under the scoped root — silently defeating this
-        environment's profile isolation. Excluding the name means the snapshot
-        never carries it and the per-command export is always the live value.
-        """
-        return ("HERMES_HOME",)
-
     def __init__(self, host: str, user: str, cwd: str = "~",
                  timeout: int = 60, port: int = 22, key_path: str = "",
                  probe_only: bool = False, sync_files: bool = True, persistent: bool = True):
@@ -189,31 +136,12 @@ class SSHEnvironment(BaseEnvironment):
             return
         self._remote_home_detected = False
         self._remote_home = self._detect_remote_home()
-        # Profile-scoped remote root + persisted manifest: the PR's whole
-        # point. Base still syncs every profile into one shared
-        # "<home>/.hermes", which is what lets two profiles overwrite each
-        # other's trees and forces a full re-upload after eviction.
-        manifest_scope = hashlib.sha256(
-            hermes_home_key().encode()
-        ).hexdigest()
-        self._remote_hermes_home = f"{self._remote_home}/.hermes/profiles/{manifest_scope}"
-        self._sync_manifest_path = f"{self._remote_hermes_home}/.sync-manifest.json"
-        self._sync_manifest_key = (
-            f"{hermes_home_key()}|{self.user}@{self.host}:{self.port}|"
-            f"{self._remote_hermes_home}"
-        )
-
         if sync_files:
             self._ensure_remote_dirs()
             self._sync_manager = FileSyncManager(
-                get_files_fn=lambda: iter_sync_files(self._remote_hermes_home),
-                upload_fn=self._scp_upload,
-                delete_fn=self._ssh_delete,
-                bulk_upload_fn=self._ssh_bulk_upload,
-                bulk_download_fn=self._ssh_bulk_download,
-                manifest_load_fn=self._load_sync_manifest,
-                manifest_save_fn=self._save_sync_manifest,
-            )
+                get_files_fn=lambda: iter_sync_files(f"{self._remote_home}/.hermes"),
+                upload_fn=self._scp_upload, delete_fn=self._ssh_delete,
+                bulk_upload_fn=self._ssh_bulk_upload, bulk_download_fn=self._ssh_bulk_download)
             self._sync_manager.sync(force=True)
         self.init_session()
 
@@ -289,124 +217,11 @@ class SSHEnvironment(BaseEnvironment):
                 return result.stdout.strip()
         return "/root" if self.user == "root" else f"/home/{self.user}"
 
-    def _load_sync_manifest(self) -> tuple[dict[str, tuple[int, int, int, int]], dict[str, str]] | None:
-        path = shlex.quote(self._sync_manifest_path)
-        cmd = self._build_ssh_command()
-        cmd.append(f"if test -f {path}; then cat {path}; else exit 3; fi")
-        result = subprocess.run(
-            cmd,
-            capture_output=True,
-            text=True, encoding="utf-8", errors="replace",
-            timeout=10,
-            stdin=subprocess.DEVNULL,
-            check=False,
-        )
-        if result.returncode == 3:
-            return None
-        if result.returncode != 0:
-            raise RuntimeError(
-                f"remote sync manifest read failed: {result.stderr.strip()}"
-            )
-        try:
-            payload = json.loads(result.stdout)
-        except (TypeError, ValueError):
-            return None
-        if not isinstance(payload, dict):
-            return None
-        if payload.get("version") != 2 or payload.get("key") != self._sync_manifest_key:
-            return None
-        files = payload.get("files")
-        if not isinstance(files, dict):
-            return None
-
-        parsed: dict[str, tuple[int, int, int, int]] = {}
-        for remote_path, file_key in files.items():
-            if not isinstance(remote_path, str) or not isinstance(file_key, list):
-                return None
-            if len(file_key) != 4:
-                return None
-            try:
-                key = tuple(int(part) for part in file_key)
-            except (TypeError, ValueError, OverflowError):
-                return None
-            parsed[remote_path] = key
-        raw_hashes = payload.get("hashes", {})
-        if not isinstance(raw_hashes, dict):
-            raw_hashes = {}
-        hashes = {
-            remote_path: digest
-            for remote_path, digest in raw_hashes.items()
-            if isinstance(remote_path, str)
-            and isinstance(digest, str)
-            and len(digest) == 64
-        }
-        return parsed, hashes
-
-    def _save_sync_manifest(
-        self,
-        files: dict[str, tuple[int, int, int, int]],
-        hashes: dict[str, str],
-    ) -> None:
-        payload = json.dumps(
-            {
-                "version": 2,
-                "key": self._sync_manifest_key,
-                "files": {remote_path: list(key) for remote_path, key in files.items()},
-                "hashes": hashes,
-            },
-            sort_keys=True,
-        )
-        manifest_path = shlex.quote(self._sync_manifest_path)
-        manifest_dir = shlex.quote(self._sync_manifest_path.rsplit("/", 1)[0])
-        cmd = self._build_ssh_command()
-        cmd.append(
-            f"tmp=$(mktemp {manifest_dir}/.sync-manifest.XXXXXX) "
-            f"&& cat > \"$tmp\" && chmod 600 \"$tmp\" && mv \"$tmp\" {manifest_path}"
-        )
-        result = subprocess.run(
-            cmd,
-            input=payload,
-            capture_output=True,
-            text=True, encoding="utf-8", errors="replace",
-            timeout=10,
-            check=False,
-        )
-        if result.returncode != 0:
-            raise RuntimeError(
-                f"remote sync manifest write failed: {result.stderr.strip()}"
-            )
-
     def _ensure_remote_dirs(self) -> None:
-        """Create the profile-scoped ~/.hermes tree on remote in one SSH call.
-
-        Also points ``~/.hermes/skills`` at this profile's ``skills/``. Skills
-        advertise literal ``~/.hermes/skills/<name>/scripts/...`` commands in
-        their SKILL.md (48 of them on this install), and the shell expands that
-        tilde itself — exporting HERMES_HOME does not redirect it. Without the
-        link every such command reaches the unscoped shared path, which after
-        this PR holds a stale copy or nothing at all.
-
-        The link is only created when nothing already occupies that path, so a
-        real shared ``skills/`` directory from an older layout is never
-        replaced. ``ln -sfn`` alone would silently retarget a live directory
-        symlink, so the existence test is the guard, not a nicety.
-        """
-        base = self._remote_hermes_home
+        """Create base ~/.hermes directory tree on remote in one SSH call."""
+        base = f"{self._remote_home}/.hermes"
         self._run_ssh(quoted_mkdir_command([base, f"{base}/skills", f"{base}/credentials", f"{base}/cache"]),
                       timeout=10)
-        legacy_skills = f"{self._remote_home}/.hermes/skills"
-        scoped_skills = f"{base}/skills"
-        # `[ -e ]` is false for a dangling symlink, so a link left by a previous
-        # profile is replaced; a real directory or live link is left alone.
-        self._run_ssh(
-            f"if [ ! -e {shlex.quote(legacy_skills)} ]; then "
-            f"rm -f {shlex.quote(legacy_skills)} 2>/dev/null; "
-            f"ln -s {shlex.quote(scoped_skills)} {shlex.quote(legacy_skills)} 2>/dev/null; "
-            f"fi",
-            timeout=10,
-        )
-
-    # _get_sync_files provided via iter_sync_files in FileSyncManager init
 
     def _scp_upload(self, host_path: str, remote_path: str) -> None:
         """Upload a single file via scp over ControlMaster."""
@@ -418,14 +233,15 @@ class SSHEnvironment(BaseEnvironment):
             raise _sync_error(f"scp failed: {result.stderr.strip()}", f"File sync to {self.user}@{self.host}")
 
     def _ssh_bulk_upload(self, files: list[tuple[str, str]]) -> None:
-        """Upload many files in one tar-over-SSH stream; tar creates nested directories."""
+        """Upload many files in one tar-over-SSH stream: local ``tar c`` piped through one SSH
+        connection to remote ``tar x``, after a single batched ``mkdir -p``."""
         if not files:
             return
-
-        base = self._remote_hermes_home
-        self._run_ssh_checked(
-            quoted_mkdir_command([base]), 30, "remote mkdir failed",
-            f"Remote directory setup on {self.host}")
+        base = f"{self._remote_home}/.hermes"
+        parents = unique_parent_dirs(files)
+        if parents:
+            self._run_ssh_checked(quoted_mkdir_command(parents), 30, "remote mkdir failed",
+                                  f"Remote directory setup on {self.host}")
 
         # Symlink staging avoids fragile GNU tar --transform rules. On Windows
         # without Developer Mode symlink creation raises OSError winerror 1314;
@@ -449,17 +265,9 @@ class SSHEnvironment(BaseEnvironment):
 
             # --no-overwrite-dir keeps tar from stamping the staging dir's mode onto
             # existing dirs (e.g. /home/<user>); a umask-002 0775 home breaks sshd StrictModes.
-            ssh_cmd = self._build_ssh_command() + [
-                f"tar xf - --no-overwrite-dir -C {shlex.quote(base)}"]
-            # Fork: COPYFILE_DISABLE stops macOS tar from seeding AppleDouble ``._*`` stubs remotely.
-            # The local tar is the user's own binary, so it keeps the unscrubbed env (legacy behavior).
-            from terminal_backends.local import build_subprocess_env
-            tar_env = build_subprocess_env(scrub_secrets=False, inherit_profile_home=False,
-                                           extra={"COPYFILE_DISABLE": "1"})
-            tar_proc = subprocess.Popen(
-                ["tar", "-chf", "-", "-C", staging, "."],
-                env=tar_env, stdin=subprocess.DEVNULL,
-                stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            ssh_cmd = self._build_ssh_command() + [f"tar xf - --no-overwrite-dir -C {shlex.quote(base)}"]
+            tar_proc = subprocess.Popen(["tar", "-chf", "-", "-C", staging, "."], stdin=subprocess.DEVNULL,
+                                        stdout=subprocess.PIPE, stderr=subprocess.PIPE)
             try:
                 ssh_proc = subprocess.Popen(ssh_cmd, stdin=tar_proc.stdout,
                                             stdout=subprocess.PIPE, stderr=subprocess.PIPE)
@@ -469,7 +277,7 @@ class SSHEnvironment(BaseEnvironment):
                 raise
             tar_proc.stdout.close()  # let tar_proc receive SIGPIPE if ssh_proc exits early
             try:
-                _, ssh_stderr = ssh_proc.communicate(timeout=_bulk_upload_timeout(files))
+                _, ssh_stderr = ssh_proc.communicate(timeout=120)
                 # communicate() (not wait()) drains stderr so tar can't deadlock on >PIPE_BUF errors.
                 if tar_proc.poll() is None:
                     _, tar_stderr_raw = tar_proc.communicate(timeout=10)
@@ -496,50 +304,22 @@ class SSHEnvironment(BaseEnvironment):
         """Download remote .hermes/ as a tar archive."""
         # Tar from / with the full path so archive entries keep absolute paths
         # (home/user/.hermes/skills/f.py), matching _pushed_hashes keys.
-        # Profile-scoped base (this PR) so sync-back only pulls THIS profile's
-        # tree instead of every profile sharing one remote directory.
-        rel_base = self._remote_hermes_home.lstrip("/")
-        # The remote tree is live: a running agent writes cache and log files
-        # while tar reads them, which tar reports as "file changed as we read
-        # it" and exits 1. That is a warning about a file we will pick up on
-        # the next sync, not a transfer failure. --warning= is GNU-only and the
-        # remote may run BSD/libarchive tar, so tolerate the exit code below
-        # instead of passing a flag that would make every download fail there.
-        # Never pull back remote-only build artifacts. `venvs/` is created ON
-        # the remote by tooling and is never uploaded (the push side sends an
-        # explicit file list), so every byte of it is one-way junk that the
-        # diff below discards anyway. Measured on the Hetzner QA box: it is
-        # 204 MB of the 247 MB tree and takes sync_back from 6.6s to 56s, so
-        # three retries overrun the 120s shutdown watchdog and the gateway is
-        # SIGKILLed mid-cleanup. It also contains an absolute symlink
-        # (venvs/*/bin/python), which makes Python's tarfile extraction raise
-        # "is a link to an absolute path" and fail the attempt outright.
-        # Excluding it fixes both the timeout and the hard error.
-        exclude_args = " ".join(
-            [
-                f"--exclude={shlex.quote(f'{rel_base}/{directory}')}"
-                for directory in _SYNC_BACK_EXCLUDE_DIRS
-            ]
-            + [
-                f"--exclude={shlex.quote(pattern)}"
-                for pattern in _SYNC_BACK_EXCLUDE_GLOBS
-            ]
-        )
+        rel_base = f"{self._remote_home}/.hermes".lstrip("/")
+        # Live sockets inside .hermes (gateway.sock and friends) cannot be archived: tar prints
+        # "socket ignored" and some builds exit 2, which failed every sync-back and left a
+        # multi-GB temp tar behind on each retry. Exclude them up front.
         ssh_cmd = self._build_ssh_command() + [
-            f"tar cf - -C / {exclude_args} {shlex.quote(rel_base)}"]
+            f"tar cf - --exclude='*.sock' -C / {shlex.quote(rel_base)}"]
         with open(dest, "wb") as f:
-            result = subprocess.run(
-                ssh_cmd, stdin=subprocess.DEVNULL, stdout=f,
-                stderr=subprocess.PIPE, timeout=_BULK_UPLOAD_MAX_TIMEOUT, check=False)
-        stderr = (result.stderr or b"").decode(errors="replace").strip()
+            result = subprocess.run(ssh_cmd, stdin=subprocess.DEVNULL, stdout=f, stderr=subprocess.PIPE, timeout=120, check=False)
         if result.returncode != 0:
+            stderr = result.stderr.decode(errors="replace").strip()
+            # A socket not named *.sock is the only rc=2 we knowingly accept, and only when
+            # nothing else was reported — anchored to the diagnostic suffix so a filename merely
+            # containing "socket ignored" cannot sneak through. Every other status still fails.
             diagnostic_lines = [line for line in stderr.splitlines() if line.strip()]
-            tolerated = (
-                result.returncode == 1 and _tar_stderr_is_only_concurrent_change(stderr)
-            ) or (
-                result.returncode == 2 and bool(diagnostic_lines)
-                and all(line.endswith(": socket ignored") for line in diagnostic_lines)
-            )
+            tolerated = result.returncode == 2 and bool(diagnostic_lines) and all(
+                line.endswith(": socket ignored") for line in diagnostic_lines)
             if not tolerated:
                 raise _sync_error(f"SSH bulk download failed: {stderr}",
                                   f"File sync from {self.host}")
@@ -558,14 +338,8 @@ class SSHEnvironment(BaseEnvironment):
         ``terminal.env_passthrough``) the way docker does: ``SendEnv`` carries the names, the ssh
         client's env carries the values, so secrets never enter the remote ``bash -c`` argv. The
         remote sshd must ``AcceptEnv`` them (#14091). Profile-scoped names missing from the active
-        scope are unset remotely so a shared host cannot serve another profile's value.
-
-        HERMES_HOME is exported inline (this PR) rather than sent via SendEnv: it is a path, not a
-        secret, so the argv is a safe place for it, and sending it would need another AcceptEnv
-        entry on every remote host. Without it the remote agent writes to the unscoped default and
-        the profile isolation this PR adds is lost on the remote side."""
+        scope are unset remotely so a shared host cannot serve another profile's value."""
         values, unset_names = resolve_passthrough_env(hermes_env_loader=load_hermes_env_vars)
-        cmd_string = f"export HERMES_HOME={shlex.quote(self._remote_hermes_home)}; {cmd_string}"
         cmd = self._build_ssh_command(send_env=values) + bash_argv(shlex.quote(prepend_unset(cmd_string, unset_names)), login)
         client_env = client_env_with(values)
         return _popen_bash(cmd, stdin_data, env=client_env) if client_env is not None else _popen_bash(cmd, stdin_data)

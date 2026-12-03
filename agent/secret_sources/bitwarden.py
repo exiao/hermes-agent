@@ -17,7 +17,6 @@ import logging
 import os
 import re
 import shutil
-import subprocess  # tests monkeypatch ``bw.subprocess.run``; production goes through run_cli
 import time
 import urllib.parse
 from pathlib import Path
@@ -336,7 +335,6 @@ def _read_encrypted_disk_cache(*, cache_key: _CacheKey, access_token: str, max_a
 
 def _fetch_with_rate_limit_retry(
     bws: Path, access_token: str, project_id: str, server_url: str,
-    scoped_env: Optional[dict[str, str]] = None,
 ) -> tuple[dict[str, str], list[str]]:
     """One ``bws secret list`` with bounded retries on server-side 429s.
 
@@ -347,7 +345,7 @@ def _fetch_with_rate_limit_retry(
     """
     for attempt in range(_BWS_RATE_LIMIT_RETRIES + 1):
         try:
-            return _run_bws_list(bws, access_token, project_id, server_url, scoped_env=scoped_env)
+            return _run_bws_list(bws, access_token, project_id, server_url)
         except RuntimeError as exc:
             if (attempt >= _BWS_RATE_LIMIT_RETRIES
                     or _bws_error_kind(exc) != ErrorKind.RATE_LIMITED):
@@ -365,7 +363,6 @@ def fetch_bitwarden_secrets(
     cache_ttl_seconds: float = 300, use_cache: bool = True, server_url: str = "",
     home_path: Optional[Path] = None, encrypted_cache_enabled: bool = False,
     encrypted_cache_max_stale_seconds: float = 0,
-    scoped_env: Optional[dict[str, str]] = None,
 ) -> tuple[dict[str, str], list[str]]:
     """Pull the secrets for ``project_id`` from BSM → ``(secrets, warnings)``.
 
@@ -414,9 +411,7 @@ def fetch_bitwarden_secrets(
                            "`hermes secrets bitwarden setup`.")
 
     try:
-        secrets, warnings = _fetch_with_rate_limit_retry(
-            bws, access_token, project_id, server_url, scoped_env=scoped_env
-        )
+        secrets, warnings = _fetch_with_rate_limit_retry(bws, access_token, project_id, server_url)
     except RuntimeError as exc:
         # Stale fallback ONLY for transport failures — never AUTH_FAILED / INTERNAL,
         # where old secrets would mask a real problem (without it a fleet sharing
@@ -451,22 +446,6 @@ def fetch_bitwarden_secrets(
     return secrets, warnings
 
 
-_BWS_RUNTIME_ENV_EXACT = frozenset({
-    "PATH", "HOME", "USER", "LOGNAME", "SHELL", "PWD",
-    "TMPDIR", "TMP", "TEMP", "LANG", "LC_ALL", "LC_CTYPE", "TERM",
-    "SSL_CERT_FILE", "SSL_CERT_DIR", "CURL_CA_BUNDLE", "REQUESTS_CA_BUNDLE",
-    "NODE_EXTRA_CA_CERTS", "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY",
-    "http_proxy", "https_proxy", "all_proxy", "no_proxy", "SYSTEMROOT",
-    "SYSTEMDRIVE", "WINDIR", "COMSPEC", "PATHEXT", "USERPROFILE", "APPDATA",
-    "LOCALAPPDATA", "PROGRAMDATA", "HOMEDRIVE", "HOMEPATH",
-    "NUMBER_OF_PROCESSORS", "NO_COLOR", "RUST_LOG", "RUST_BACKTRACE",
-})
-
-
-def _is_bws_runtime_env(name: str) -> bool:
-    return name in _BWS_RUNTIME_ENV_EXACT or name.startswith("LC_")
-
-
 def _summarize_bws_stderr(raw: str) -> str:
     """Reduce a bws (color-eyre) error dump to its numbered cause lines joined with
     ``; `` (dropping ``Location:``/``Backtrace`` on); raw text if unrecognized."""
@@ -481,36 +460,14 @@ def _summarize_bws_stderr(raw: str) -> str:
     return "; ".join(causes) if causes else text
 
 
-def _run_bws_list(
-    bws: Path,
-    access_token: str,
-    project_id: str,
-    server_url: str = "",
-    scoped_env: Optional[dict[str, str]] = None,
-) -> tuple[dict[str, str], list[str]]:
+def _run_bws_list(bws: Path, access_token: str, project_id: str, server_url: str = "") -> tuple[dict[str, str], list[str]]:
     # `--` terminates option parsing so the project id can never be read as a
     # bws flag, whatever it contains. Matches `op read` in onepassword.py.
     cmd = [str(bws), "secret", "list", "--output", "json", "--", project_id]
     # The bws child gets its access token and an allowlisted env, never the
     # post-dotenv provider credentials (or, under multiplex, a sibling's).
-    if scoped_env is not None:
-        # Fork: a profile-scoped fetch (the private mapping build_profile_secret_scope resolves
-        # against) carries no PATH/HOME/proxy vars, so take the runtime basics from the process and
-        # ONLY the BWS_* bootstrap from the profile's own mapping, never the process owner's.
-        env = {
-            key: value for key, value in os.environ.items()
-            if isinstance(value, str) and _is_bws_runtime_env(key)
-        }
-        env.pop("BWS_SERVER_URL", None)
-        env.update(
-            (key, value) for key, value in scoped_env.items()
-            if key.startswith("BWS_") and isinstance(value, str)
-        )
-        env["BWS_ACCESS_TOKEN"] = access_token
-        env["NO_COLOR"] = "1"
-    else:
-        env = build_minimal_provider_env(allow_env=BWS_ENV_ALLOW,
-                                         extra_env={"BWS_ACCESS_TOKEN": access_token})
+    env = build_minimal_provider_env(allow_env=BWS_ENV_ALLOW,
+                                     extra_env={"BWS_ACCESS_TOKEN": access_token})
     # Empty server_url keeps whatever BWS_SERVER_URL the shell already had (manual
     # overrides keep working), but only once it validates — see apply_server_url_to_env.
     env_warnings: list[str] = []
@@ -585,12 +542,7 @@ class BitwardenSource(SecretSource):
                            "default": ""},
         }
 
-    def fetch(
-        self,
-        cfg: dict,
-        home_path: Path,
-        environ: Optional[dict[str, str]] = None,
-    ) -> FetchResult:
+    def fetch(self, cfg: dict, home_path: Path) -> FetchResult:
         cfg = cfg if isinstance(cfg, dict) else {}
         result = FetchResult()
 
@@ -617,7 +569,6 @@ class BitwardenSource(SecretSource):
                 access_token=access_token, project_id=project_id, binary=binary,
                 cache_ttl_seconds=coerce_float(cfg.get("cache_ttl_seconds", 300), 300.0),
                 server_url=str(cfg.get("server_url", "") or "").strip(), home_path=home_path,
-                scoped_env=environ,
                 encrypted_cache_enabled=bool(encrypted_cfg.get("enabled", False)),
                 encrypted_cache_max_stale_seconds=coerce_float(encrypted_cfg.get("max_stale_seconds", 0), 0.0),
             )
