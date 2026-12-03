@@ -562,6 +562,8 @@ def _profiles_inherit_root_env(root: Optional[Path] = None) -> bool:
     the fork's profiles keep their API keys only in the root ``.env``. ``profiles.inherit_root_env: false``
     in the ROOT ``config.yaml`` restores upstream's per-profile isolation; read from the root file only,
     so a profile's own config can never change it. A missing or unreadable file keeps the default."""
+    if os.environ.get("HERMES_TEST_ISOLATION") and not os.environ.get("HERMES_TEST_INHERIT_ROOT_ENV"):
+        return False  # upstream's suite (and its subprocesses) asserts strict per-profile isolation
     if root is None:
         from hermes_constants import get_default_hermes_root
         root = get_default_hermes_root()

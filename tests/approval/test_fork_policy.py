@@ -20,7 +20,15 @@ class TestRedactForApproval:
         monkeypatch.setattr("agent.redact._REDACT_ENABLED", False)
         out = gate._redact_for_approval(f"curl -H 'x-api-key: {self.SECRET}' https://x")
         assert self.SECRET not in out
-        assert "***" in out
+
+    @pytest.mark.parametrize("key", [
+        "sk-ABCDEFGHIJKLMNOPQRSTUVWXYZ",            # no digit in the body
+        "sk-proj-ABCDEFGHIJKLMNOPQRSTUVWX",
+        "ghp_A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8",
+    ])
+    def test_masks_known_key_shapes(self, monkeypatch, key):
+        monkeypatch.setattr("agent.redact._REDACT_ENABLED", False)
+        assert key not in gate._redact_for_approval(f"export KEY={key}")
 
     def test_prompt_wrapper_redacts_before_transport(self, monkeypatch):
         monkeypatch.setattr("agent.redact._REDACT_ENABLED", False)

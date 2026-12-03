@@ -117,17 +117,16 @@ def is_root_inherited_channel_key(name: str) -> bool:
     inherited the default's token would connect (or be counted as connecting) the same bot twice —
     the duplicate-credential guard upstream's multiplexer and ``gateway migrate`` enforce. A profile
     that wants a channel names it in its own ``.env``, or routes through the default's bot.
-    Prefixes shared with tools (``TWILIO_``, ``EMAIL_``) are inherited except for their policy keys.
+    Prefixes shared with tools (``TWILIO_``, ``EMAIL_``) are never inherited either: their credentials
+    alone switch the SMS/email adapter on, so an inherited set would start a second adapter on the
+    root's number or inbox. A profile that needs them for a tool names them in its own ``.env``.
     Static and import-light (built-in platforms, platforms that left core, gateway-wide policy):
     it runs inside every scope build, before plugins are discovered."""
     if name in _GATEWAY_POLICY_KEYS:
         return True
-    if name.startswith(_TOOL_SHARED_PREFIXES):
-        return name.endswith(_POLICY_MARKERS)
     return name.startswith(_root_channel_prefixes())
 
 
-_TOOL_SHARED_PREFIXES = tuple(p for group in _SHARED_WITH_TOOLS.values() for p in group)
 _ROOT_CHANNEL_PREFIXES: Optional[tuple[str, ...]] = None
 
 
@@ -153,7 +152,7 @@ def _root_channel_prefixes() -> tuple[str, ...]:
             prefixes.update(feature.enable_env or ())
     except Exception:
         complete = False
-    found = tuple(sorted(p for p in prefixes if not p.startswith(_TOOL_SHARED_PREFIXES)))
+    found = tuple(sorted(prefixes))
     if complete:
         _ROOT_CHANNEL_PREFIXES = found
     return found

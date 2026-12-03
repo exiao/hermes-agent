@@ -79,15 +79,15 @@ def _ctx(name: str):
 # --- Fork: approval display redaction -------------------------------------------------------------------------------
 # Prefixed API keys are masked on every approval surface even when ``security.redact_secrets`` is off:
 # the gateway paints these into Discord/Slack, which are screenshottable.
-# Key bodies have no path characters and contain a digit, so paths and service names
-# (``api-gateway-prod``, ``hf_cache_dir/``) stay visible to the person approving.
-_APPROVAL_SECRET_RE = re.compile(
-    r"\b(?:sk|rk|pk|xox[baprs]|gh[pousr]|github_pat|hf)[-_](?=[A-Za-z0-9_-]*\d)[A-Za-z0-9_-]{16,}\b")
-
-
 def _redact_for_approval(text: str) -> str:
-    from agent.redact import redact_approval_display
-    return _APPROVAL_SECRET_RE.sub("***", redact_approval_display(text or ""))
+    """Fork: upstream's approval display redaction plus the full known-key-prefix pass, forced on
+    (approval prompts, plugin hooks and pending results must never show a live key)."""
+    from agent.redact import redact_approval_display, redact_sensitive_text
+    shown = redact_approval_display(text or "")
+    try:
+        return redact_sensitive_text(shown, force=True)
+    except Exception:  # a redactor failure must never break the approval or show the raw text
+        return "[redaction failed]" if shown else shown
 
 
 def prompt_dangerous_approval(command: str, description: str, **kwargs):
