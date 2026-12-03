@@ -30,6 +30,9 @@ def _make_agent():
 
 def _restore_after_fallback(primary_model):
     agent = _make_agent()
+    # Fork: agent.announce_fallback off (default) buffers the switch and posts no "restored" line
+    # for it (tests/agent/test_announce_fallback.py); this test asserts the live-notice behaviour.
+    agent._announce_fallback = True
     agent._primary_runtime["model"] = primary_model
     agent._primary_runtime["provider"] = "alibaba-token-plan"
     fb_client = MagicMock()

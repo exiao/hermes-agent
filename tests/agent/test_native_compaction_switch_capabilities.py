@@ -46,11 +46,13 @@ def test_default_openai_destination_is_enabled_without_explicit_base_url():
     assert capabilities == {"native_compaction": True}
 
 
-def test_astra_direct_and_codex_destinations_are_enabled():
+def test_astra_codex_oauth_destination_is_enabled_and_direct_api_is_not():
+    # Upstream narrowed Astra native compaction to official Codex OAuth (33b2461be4); the direct
+    # API route stays on local compaction (tests/agent/test_astra_oauth_native_compaction.py).
     assert resolve_native_compaction_capabilities(
         model="gpt-6-astra-900k",
         base_url="https://api.openai.com/v1",
-    ) == {"native_compaction": True}
+    ) == {"native_compaction": False}
     assert resolve_native_compaction_capabilities(
         model="gpt-6-astra-900k",
         base_url="https://chatgpt.com/backend-api/codex",

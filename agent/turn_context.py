@@ -1254,15 +1254,21 @@ def _sync_compressor_runtime(agent: Any) -> None:
     )
     if ineffective_count:
         compressor._ineffective_compression_count = ineffective_count
-        session_db = getattr(compressor, "_session_db", None)
-        session_id = getattr(compressor, "_session_id", "")
-        getter = getattr(session_db, "get_compression_ineffective_count", None)
-        setter = getattr(session_db, "set_compression_ineffective_count", None)
-        if callable(getter) and callable(setter) and session_id:
-            try:
-                if not getter(session_id):
-                    setter(session_id, ineffective_count)
-            except Exception:
+        # Repair the durable row through the compressor's own durable helpers so the write
+        # goes to the storage interface handle (lineage repo) when one is bound, else the
+        # legacy store's method. A failed read or write keeps the local breaker authoritative.
+        durable_read = getattr(compressor, "_durable_read", None)
+        durable_write = getattr(compressor, "_durable_write", None)
+        bound = getattr(compressor, "_session_db", None) is not None and getattr(compressor, "_session_id", "")
+        if bound and callable(durable_read) and callable(durable_write):
+            found, stored = durable_read(
+                "get_compression_ineffective_count", "compression ineffective count", int, 0,
+            )
+            if not found:
+                compressor._ineffective_count_persist_failed = True
+            elif not stored and not durable_write(
+                "set_compression_ineffective_count", "compression ineffective count", ineffective_count,
+            ):
                 compressor._ineffective_count_persist_failed = True
     if cooldown_deadline > time.monotonic():
         compressor._summary_failure_cooldown_until = cooldown_deadline

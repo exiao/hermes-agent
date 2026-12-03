@@ -536,15 +536,18 @@ async def test_the_next_command_after_a_terminal_refresh_runs_on_the_new_backend
     monkeypatch.setattr(terminal_tool, '_create_configured_env',
                         lambda config, env_type, **k: built.append(_Backend(env_type, k['cwd'])) or built[-1])
     home = _home(monkeypatch)
+    # A real directory: the local backend drops a recorded cwd that no longer exists.
+    old_dir = tmp_path / 'old-backend'
+    old_dir.mkdir()
     store, authority = await _owner_authority(home)
     owner, later, last = _connect(authority), _connect(authority), _connect(authority)
     try:
         sid = (await _call(owner, 'session.create', request_id='t', source='cli', cwd=str(tmp_path)))['session_id']
-        assert _terminal(authority, sid, 'cd /srv/old-backend')['exit_code'] == 0
+        assert _terminal(authority, sid, f'cd {old_dir}')['exit_code'] == 0
         (home / 'config.yaml').write_text(BEFORE.replace('max_turns: 30', 'max_turns: 9'))
         await _call(later, 'session.resume', session_id=sid)
         _terminal(authority, sid, 'pwd')
-        assert (built[-1].env_type, built[-1].ran[-1]) == ('local', '/srv/old-backend')
+        assert (built[-1].env_type, built[-1].ran[-1]) == ('local', str(old_dir))
         (home / 'config.yaml').write_text(AFTER)
         await _call(last, 'session.resume', session_id=sid)
         fresh = (await _call(owner, 'session.create', request_id='f', source='cli', cwd=str(tmp_path)))['session_id']
@@ -552,7 +555,7 @@ async def test_the_next_command_after_a_terminal_refresh_runs_on_the_new_backend
         _terminal(authority, sid, 'pwd')
         # Both on docker (a persistent container is the profile's, one for both), in the new binding's directory.
         ran = [cwd for backend in built if backend.env_type == 'docker' for cwd in backend.ran]
-        assert len(ran) == 2 and ran[1] == ran[0] != '/srv/old-backend', [(b.env_type, b.ran) for b in built]
+        assert len(ran) == 2 and ran[1] == ran[0] != str(old_dir), [(b.env_type, b.ran) for b in built]
     finally:
         for connection in (owner, later, last):
             await connection.close()

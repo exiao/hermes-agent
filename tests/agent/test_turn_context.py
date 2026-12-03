@@ -15,7 +15,8 @@ from unittest.mock import MagicMock, patch
 import pytest
 
 from agent.context_compressor import ContextCompressor
-from hermes_state import SessionDB
+from tests.fixtures.storage_seed import seed_session
+from tests.gateway.fixtures.storage_handles import close_storage_handles, storage_handle  # noqa: F401 - closes handles
 from agent.message_metadata import TYPED_ASK
 from agent.prompt_builder import steer_user_row
 from agent.turn_context import (
@@ -162,10 +163,10 @@ def _make_agent_with_cooldown(db_path, session_id, *, cooldown_until=None):
         side_effect=lambda messages, *_a, **_k: (messages, "SYSTEM")
     )
 
-    db = SessionDB(db_path=db_path)
-    db.create_session(session_id, source="cli")
+    db = storage_handle(db_path.parent)
+    seed_session(db, session_id, "cli")
     if cooldown_until is not None:
-        db.record_compression_failure_cooldown(session_id, cooldown_until, "timeout")
+        db.messages.record_compression_cooldown(session_id, cooldown_until, "timeout")
 
     with patch("agent.context_compressor.get_model_context_length", return_value=100000):
         compressor = ContextCompressor(
@@ -175,9 +176,10 @@ def _make_agent_with_cooldown(db_path, session_id, *, cooldown_until=None):
             protect_last_n=2,
             quiet_mode=True,
         )
-    compressor.bind_session_state(db, session_id)
+    compressor.bind_session_state(db, session_id, persistence=db)
     agent.context_compressor = compressor
     agent._session_db = db
+    agent.persistence = db
     return agent
 
 
@@ -793,14 +795,14 @@ def test_runtime_sync_keeps_local_anti_thrash_breaker_when_repair_fails(tmp_path
     db_path = tmp_path / "state.db"
     agent = _make_agent_with_cooldown(db_path, "sess-1")
     db = agent._session_db
-    db.set_compression_ineffective_count("sess-1", 2)
+    db.lineage.set_compression_ineffective_count("sess-1", 2)
     agent.context_compressor._ineffective_compression_count = 2
     # Force the per-turn runtime calibration through update_model(), which
     # clears its local count before the turn-context code rehydrates it.
     agent.model = "new-runtime-model"
 
     with patch.object(
-        db,
+        db.lineage,
         "set_compression_ineffective_count",
         side_effect=Exception("state DB locked"),
     ):
@@ -809,7 +811,7 @@ def test_runtime_sync_keeps_local_anti_thrash_breaker_when_repair_fails(tmp_path
     # update_model's reset write failed, so the durable row survives. The
     # local gate must immediately mirror it even though there is no repair
     # write to make in this turn.
-    assert db.get_compression_ineffective_count("sess-1") == 2
+    assert db.lineage.compression_ineffective_count("sess-1") == 2
     assert agent.context_compressor._ineffective_compression_count == 2
 
 
@@ -820,10 +822,10 @@ def test_runtime_sync_keeps_failed_local_anti_thrash_breaker_through_refresh(tmp
     agent.context_compressor._ineffective_compression_count = 2
     agent.model = "new-runtime-model"
 
-    with patch.object(db, "set_compression_ineffective_count", side_effect=Exception("state DB locked")):
+    with patch.object(db.lineage, "set_compression_ineffective_count", side_effect=Exception("state DB locked")):
         _build(agent)
 
-    assert db.get_compression_ineffective_count("sess-1") == 0
+    assert db.lineage.compression_ineffective_count("sess-1") == 0
     assert agent.context_compressor._automatic_compression_blocked() is True
 
 
@@ -831,11 +833,11 @@ def test_runtime_sync_blocks_after_strike_repair_write_fails(tmp_path):
     """A successful reset cannot disarm a local strike whose repair did not persist."""
     agent = _make_agent_with_cooldown(tmp_path / "state.db", "sess-1")
     db = agent._session_db
-    db.set_compression_ineffective_count("sess-1", 2)
+    db.lineage.set_compression_ineffective_count("sess-1", 2)
     agent.context_compressor._ineffective_compression_count = 2
     agent.model = "new-runtime-model"
 
-    original_set = db.set_compression_ineffective_count
+    original_set = db.lineage.set_compression_ineffective_count
     writes = 0
 
     def persist_count(session_id, count):
@@ -845,18 +847,18 @@ def test_runtime_sync_blocks_after_strike_repair_write_fails(tmp_path):
             raise Exception("state DB locked")
         original_set(session_id, count)
 
-    with patch.object(db, "set_compression_ineffective_count", side_effect=persist_count):
+    with patch.object(db.lineage, "set_compression_ineffective_count", side_effect=persist_count):
         _build(agent)
 
     assert writes == 2
-    assert db.get_compression_ineffective_count("sess-1") == 0
+    assert db.lineage.compression_ineffective_count("sess-1") == 0
     assert agent.context_compressor._automatic_compression_blocked() is True
 
 
 def test_runtime_sync_keeps_failed_local_cooldown_through_refresh(tmp_path):
     agent = _make_agent_with_cooldown(tmp_path / "state.db", "sess-1")
     compressor = agent.context_compressor
-    with patch.object(agent._session_db, "record_compression_failure_cooldown", side_effect=Exception("state DB locked")):
+    with patch.object(agent._session_db.messages, "record_compression_cooldown", side_effect=Exception("state DB locked")):
         compressor._record_compression_failure_cooldown(60, "timeout")
         agent.model = "new-runtime-model"
         _build(agent)

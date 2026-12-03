@@ -1482,10 +1482,14 @@ def create_task(
     assignee = _canonical_assignee(assignee)
     if not title or not title.strip():
         raise ValueError("title is required")
-    if not triage and _is_spec_less(title, body, assignee or _default_assignee()):
-        triage = True
     if initial_status not in VALID_INITIAL_STATUSES:
         raise ValueError(f"initial_status must be one of {sorted(VALID_INITIAL_STATUSES)}")
+    if _is_spec_less(title, body, assignee or _default_assignee()):
+        # Fork: a spec-less placeholder parks in triage, even when created blocked: ``blocked`` is
+        # not a terminal park (unblock promotes a parent-free task to ready and spawns it).
+        triage = True
+        if initial_status == "blocked":
+            initial_status = "running"
     # Fork: strip a ``dir:``/``worktree:`` scheme prefix (the kind it names wins unless an explicit
     # non-default kind was passed); a blank path means "none" so the board default can resolve.
     workspace_kind, workspace_path = _strip_workspace_scheme(workspace_kind, workspace_path)

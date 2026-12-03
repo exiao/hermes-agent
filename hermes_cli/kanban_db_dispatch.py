@@ -2633,10 +2633,6 @@ def _default_spawn(task: Task, workspace: str, *, board: Optional[str] = None) -
             scrub_secrets=is_multiplex_active() or routed,
             inherit_profile_home=True,
         )
-    # For another profile, host plumbing only: a gateway the client cold-starts gets this env plus the
-    # assignee's secrets, which replace values but never remove one (kanban_worker_env).
-    if routed:
-        env = worker_client_env(env, profile_home)
     # The dispatcher is detached from every conversation; its worker must never
     # inherit routing mirrored by a previous gateway turn.
     from gateway.session_context import _VAR_MAP
@@ -2687,6 +2683,13 @@ def _default_spawn(task: Task, workspace: str, *, board: Optional[str] = None) -
                 }
     except Exception:
         pass
+
+    # For another profile, host plumbing only: a gateway the client cold-starts gets this env plus the
+    # assignee's secrets, which replace values but never remove one (kanban_worker_env). Applied
+    # after the explicit operator TERMINAL_* capture above, which env.update() re-adds below; every
+    # other name the dispatcher carried is reduced to the allowlist.
+    if routed:
+        env = worker_client_env(env, profile_home)
 
     # Inject HERMES_HOME so the worker reads the profile-scoped config.yaml:
     # without it the child's get_hermes_home() falls back to the DEFAULT

@@ -3218,7 +3218,10 @@ def _is_unsupported_parameter_error(exc: Exception, param: str) -> bool:
     if not param_lower:
         return False
     err_lower = str(exc).lower()
-    return param_lower in err_lower and _contains_any(err_lower, UNSUPPORTED_PARAM_MARKERS)
+    # Fork (aux-temperature-deprecated): "<param> is no longer supported" also signals a dropped
+    # parameter. Kept local so the shared marker list (reasoning-field classifier) is unchanged.
+    return param_lower in err_lower and _contains_any(
+        err_lower, (*UNSUPPORTED_PARAM_MARKERS, "no longer supported"))
 
 
 def _is_structured_output_rejection(exc: Exception) -> bool:
@@ -4345,8 +4348,14 @@ def _main_route_target(runtime: dict[str, Any], task: Optional[str]) -> tuple[st
     # config.yaml.  Pairing those independently sourced values sent the config's
     # Claude model to a Codex runtime.  Prefer a provider-owned auxiliary
     # default; when none exists, leave the model empty so Step 1 is skipped.
+    # Only a runtime on ANOTHER provider than config's (a failover, a cron run on codex) makes the
+    # config model foreign; a runtime resolved from config itself (``provider: litellm`` -> custom,
+    # requested_provider litellm) owns that model.
+    config_provider = (_read_main_provider() or "").strip().lower()
+    runtime_identities = {str(runtime.get(k) or "").strip().lower() for k in ("provider", "requested_provider")}
+    model_is_configs_own = bool(config_provider) and config_provider in runtime_identities
     skip_main_route = False
-    if runtime.get("provider") and not runtime.get("model") and main_model:
+    if runtime.get("provider") and not runtime.get("model") and main_model and not model_is_configs_own:
         provider_default = _get_aux_model_for_provider(main_provider)
         if provider_default:
             logger.info(

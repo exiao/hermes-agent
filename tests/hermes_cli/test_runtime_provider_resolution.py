@@ -140,7 +140,12 @@ def test_resolve_runtime_provider_nous_pool_uses_env_base_url_override(monkeypat
 
 
 
-def test_resolve_runtime_provider_anthropic_pool_respects_config_base_url(monkeypatch):
+@pytest.mark.parametrize("proxy_url", ["https://proxy.example.com/anthropic", "http://127.0.0.1:18801"])
+def test_resolve_runtime_provider_anthropic_pool_respects_config_base_url(monkeypatch, proxy_url):
+    """``providers.anthropic.base_url`` (how a local Anthropic billing proxy is configured) owns the
+    ``anthropic`` route as the user's named entry (custom:anthropic, upstream #151775): the turn runs
+    on the proxy with the entry's own key, never the built-in pool's token, and keeps the native
+    Messages wire even on a loopback URL that URL detection alone would send chat_completions."""
     class _Entry:
         access_token = "pool-token"
         source = "manual"
@@ -153,7 +158,6 @@ def test_resolve_runtime_provider_anthropic_pool_respects_config_base_url(monkey
         def select(self, **_kwargs):
             return _Entry()
 
-    monkeypatch.setattr(rp, "resolve_provider", lambda *a, **k: "anthropic")
     monkeypatch.setattr(
         rp,
         "load_config",
@@ -164,20 +168,38 @@ def test_resolve_runtime_provider_anthropic_pool_respects_config_base_url(monkey
             },
             "providers": {
                 "anthropic": {
-                    "base_url": "https://proxy.example.com/anthropic",
+                    "base_url": proxy_url,
+                    "api_key": "proxy-inbound-key-0123456789",
                 }
             },
         },
     )
     monkeypatch.setattr(rp, "load_pool", lambda provider: _Pool())
 
-    resolved = rp.resolve_runtime_provider(requested="anthropic")
+    for requested in ("anthropic", None):
+        resolved = rp.resolve_runtime_provider(requested=requested)
 
-    assert resolved["provider"] == "anthropic"
-    assert resolved["api_mode"] == "anthropic_messages"
-    assert resolved["api_key"] == "pool-token"
-    assert resolved["base_url"] == "https://proxy.example.com/anthropic"
-    assert resolved["base_url_from_provider_config"] is True
+        assert resolved["api_mode"] == "anthropic_messages"
+        assert resolved["base_url"].rstrip("/") == proxy_url
+        assert resolved["api_key"] == "proxy-inbound-key-0123456789"
+        assert resolved["api_key"] != "pool-token"
+
+
+def test_anthropic_named_entry_explicit_transport_still_wins(monkeypatch):
+    """The Messages default applies only when the entry names no transport of its own."""
+    monkeypatch.setattr(
+        rp,
+        "load_config",
+        lambda: {
+            "model": {"provider": "anthropic", "default": "claude-opus-4-6"},
+            "providers": {"anthropic": {"base_url": "http://127.0.0.1:18801/v1",
+                                        "api_key": "proxy-inbound-key-0123456789",
+                                        "transport": "openai_chat"}},
+        },
+    )
+    resolved = rp.resolve_runtime_provider(requested="anthropic")
+    assert resolved["api_mode"] == "chat_completions"
+    assert resolved["base_url"].rstrip("/") == "http://127.0.0.1:18801/v1"
 
 
 def test_resolve_runtime_provider_anthropic_falls_back_to_env_base_url(monkeypatch):

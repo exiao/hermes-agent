@@ -14,7 +14,6 @@ from __future__ import annotations
 import asyncio
 import logging
 from typing import Any, Optional
-from urllib.parse import quote
 
 logger = logging.getLogger(__name__)
 
@@ -275,10 +274,7 @@ async def _self_post_chat_completion(adapter: Any, *, text: str, session_id: str
                            "server, so the wake cannot reach the target session")
     if ":" in host and not host.startswith("["):
         host = f"[{host}]"  # bare IPv6 literal
-    path = "/v1/chat/completions"
-    if profile:
-        path = f"/p/{quote(profile, safe='')}{path}"
-    url = f"http://{host}:{port}{path}"
+    url = f"http://{host}:{port}/v1/chat/completions"
     headers = {"Authorization": f"Bearer {api_key}", "X-Hermes-Session-Id": session_id}
     payload = {"model": str(getattr(adapter, "_model_name", "") or "hermes-agent"),
                "messages": [{"role": "user", "content": text}], "stream": False}

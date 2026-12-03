@@ -152,6 +152,7 @@ class TestRestorePrimaryRuntime:
         )
         agent.model = "primary-model"
         agent._primary_runtime["model"] = "primary-model"
+        agent._announce_fallback = True  # fork: live switch notice, so a restore is announced
         mock_client = _mock_resolve()
         with patch(
             "agent.auxiliary_client.resolve_provider_client",

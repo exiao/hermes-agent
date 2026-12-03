@@ -16,6 +16,7 @@ import pytest
 from hermes_cli import kanban_db_connect as kbc
 
 from hermes_cli import kanban_db as kb
+from hermes_cli.kanban_db_graph import decompose_triage_task
 
 
 @pytest.fixture
@@ -147,7 +148,7 @@ def test_decompose_spec_less_child_parked_in_triage(kanban_home):
             {"title": "dev task", "body": "", "assignee": "dev"},  # spec-less
             {"title": "Wire the API client", "body": "use httpx", "assignee": "dev"},
         ]
-        ids = kb.decompose_triage_task(
+        ids = decompose_triage_task(
             conn,
             root,
             root_assignee="orchestrator",
@@ -197,7 +198,7 @@ def test_decompose_legit_word_task_children_promote(kanban_home):
             {"title": "Cleanup task", "body": "", "assignee": "ops"},
             {"title": "Research task", "body": "", "assignee": "researcher"},
         ]
-        ids = kb.decompose_triage_task(
+        ids = decompose_triage_task(
             conn,
             root,
             root_assignee="orchestrator",

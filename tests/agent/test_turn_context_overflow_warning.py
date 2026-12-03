@@ -89,6 +89,11 @@ class _WarnAgent(_FakeAgent):
 def _build_warn_agent(compressor: ContextCompressor) -> _WarnAgent:
     agent = _WarnAgent()
     agent.context_compressor = compressor
+    # Run the agent on the compressor's own route: the fork's per-turn runtime sync
+    # (_sync_compressor_runtime) would otherwise treat "test/model" as a model switch and
+    # re-resolve the 96K window this test pins (fenced lookup -> 256K fallback).
+    for attr in ("model", "provider", "base_url", "api_key", "api_mode"):
+        setattr(agent, attr, getattr(compressor, attr, "") or "")
     return agent
 
 

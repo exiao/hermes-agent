@@ -63,7 +63,10 @@ def test_claude_code_credentials_path_honours_claude_config_dir(monkeypatch, tmp
     """The documented opt-out: CLAUDE_CONFIG_DIR relocates the borrowed file exactly as the Claude CLI does."""
     monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(tmp_path / "cc"))
     assert ac.claude_code_credentials_path() == tmp_path / "cc" / ".credentials.json"
+    # Fork conftest (_neutralize_macos_keychain_creds) points the module's Path.home() at tmp_path so
+    # the suite never reads the host's Claude login; the default is still "<home>/.claude".
+    home = ac.Path.home()
     monkeypatch.setenv("CLAUDE_CONFIG_DIR", "  ")
-    assert ac.claude_code_credentials_path() == Path.home() / ".claude" / ".credentials.json"
+    assert ac.claude_code_credentials_path() == home / ".claude" / ".credentials.json"
     monkeypatch.delenv("CLAUDE_CONFIG_DIR")
-    assert ac.claude_code_credentials_path() == Path.home() / ".claude" / ".credentials.json"
+    assert ac.claude_code_credentials_path() == home / ".claude" / ".credentials.json"

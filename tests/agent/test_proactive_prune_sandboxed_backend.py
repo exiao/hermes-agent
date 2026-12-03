@@ -14,6 +14,13 @@ from tools.results import archive_compaction_drops, write_pruned_original
 _BODY = "original body " * 200
 
 
+def _fork_ssh_visible(visible: str) -> str:
+    """Fork (#272): SSH syncs each profile into its own remote root, ``~/.hermes/profiles/<sha256(home key)>``
+    (``SSHEnvironment._remote_hermes_home``), so the path the sandbox reads is under that root, not ``~/.hermes``."""
+    from terminal_backends.credential_files import _ssh_profile_remote_hermes_home
+    return visible.replace("~/.hermes", _ssh_profile_remote_hermes_home(), 1)
+
+
 @pytest.mark.parametrize(("backend", "visible_root"), [
     ("docker", "/root/.hermes/cache/pruned/"), ("modal", "/root/.hermes/cache/pruned/"),
     ("ssh", "~/.hermes/cache/pruned/"), ("daytona", "~/.hermes/cache/pruned/"),
@@ -27,6 +34,8 @@ def test_publishing_backend_archives_and_names_the_sandbox_path(tmp_path, monkey
     assert archived is not None
     host_path, stub_path = archived
     assert open(host_path, encoding="utf-8").read() == _BODY
+    if backend == "ssh":
+        visible_root = _fork_ssh_visible(visible_root)
     assert stub_path.startswith(visible_root) and stub_path.endswith(host_path.rsplit("/", 1)[1])
     assert str(tmp_path) not in stub_path  # never the host-only path
 

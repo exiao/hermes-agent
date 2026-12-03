@@ -1329,6 +1329,9 @@ def _render_skills_index(
     # Don't name web_search when the session has no web tools (dangling reference).
     _basic_tools = "terminal" if available_tools is not None and "web_search" not in available_tools else "web_search or terminal"
     index_lines = []
+    # Fork: descriptions arrive unclipped (two-tier loading shows pre-loaded skills in full); the flat
+    # index clips them to skills.index_desc_limit at a word boundary, as upstream does at parse time.
+    desc_limit = get_skill_desc_limit()
     for category in sorted(skills_by_category):
         entries = skills_by_category[category]
         if category in demoted:
@@ -1336,7 +1339,7 @@ def _render_skills_index(
             continue
         rows: dict[str, str] = {}
         for name, desc, _preloaded in sorted(entries, key=lambda x: x[0]):  # stable: first entry per name wins
-            rows.setdefault(name, desc)
+            rows.setdefault(name, clip_skill_description(desc, limit=desc_limit) if desc else desc)
         # A one-skill category is a single top-level row: its header would only repeat what the row
         # says (a skill at the top of the tree is its own category, so the name printed twice).
         indent = "  " if len(rows) == 1 else "    "

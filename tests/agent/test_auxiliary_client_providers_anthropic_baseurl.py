@@ -9,7 +9,7 @@ proxy and 401s against api.anthropic.com.
 """
 from unittest.mock import MagicMock, patch
 
-import yaml
+import hermes_yaml as yaml
 
 
 def _base_url_passed_to_build(mock_build):

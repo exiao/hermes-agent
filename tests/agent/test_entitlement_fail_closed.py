@@ -73,6 +73,7 @@ def test_restore_primary_runtime_is_gated_on_rejected_primary_slug():
 
     def _run(rejected_slug):
         agent = _make_agent(fallback_model={"provider": "zai", "model": "glm-5.2"})
+        agent._announce_fallback = True  # fork: live switch notice, so a restore is announced
         agent._primary_runtime["model"], agent._primary_runtime["provider"] = "gpt-5.6-sol", "openai-codex"
         agent._entitlement_rejected_models = {("openai-codex", rejected_slug)}
         with patch("agent.auxiliary_client.resolve_provider_client", return_value=(fb_client, None)):

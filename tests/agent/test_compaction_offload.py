@@ -20,6 +20,13 @@ import pytest
 from agent import prepared_compaction as pc
 from agent.context_compressor import COMPRESSED_SUMMARY_METADATA_KEY, ContextCompressor
 from tools.results import ARCHIVE_POINTER_SEP
+
+
+def _fork_ssh_visible(visible: str) -> str:
+    """Fork (#272): SSH syncs each profile into its own remote root, ``~/.hermes/profiles/<sha256(home key)>``
+    (``SSHEnvironment._remote_hermes_home``), so the path the sandbox reads is under that root, not ``~/.hermes``."""
+    from terminal_backends.credential_files import _ssh_profile_remote_hermes_home
+    return visible.replace("~/.hermes", _ssh_profile_remote_hermes_home(), 1)
 from agent.prepared_compaction import PreparedCompaction
 from agent.conversation_compression_manual import CompressRequest, compress_now
 
@@ -297,6 +304,8 @@ def test_the_summary_window_offload_names_the_sandbox_path_on_a_publishing_backe
 
     projected, count, written, _failed = _compressor()._offload_window_results(msgs, 0, len(msgs))
 
+    if backend == "ssh":
+        visible = _fork_ssh_visible(visible)
     assert count == 1 and len(written) == 1
     assert f"{ARCHIVE_POINTER_SEP}{visible}" in projected[1]["content"]
 

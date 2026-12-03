@@ -2774,8 +2774,6 @@ def _seed_from_env(provider: str, entries: list[PooledCredential]) -> tuple[bool
         base_url = env_url or pconfig.inference_base_url
         if provider in _ENV_SEED_PROFILE_BASE_URL:
             base_url = resolve_provider_base_url(provider, token, pconfig.inference_base_url, env_url, bundled_only=True)
-        if configured_base := _get_configured_provider_base_url(provider):
-            base_url = configured_base
         seed.upsert(f"env:{env_var}", _env_payload(env_var=env_var, token=token, base_url=base_url))
     return seed.result
 

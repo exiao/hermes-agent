@@ -3270,7 +3270,11 @@ class BasePlatformAdapter(_SessionModelSettingsMixin, ABC):
     def strip_media_directives_for_display(text: str) -> str:
         """Strip MEDIA: directives from streamed/display text. Known-extension tags are
         removed unconditionally (as ``MEDIA_TAG_CLEANUP_RE``); extension-less tags only when
-        ``validate_media_delivery_path`` accepts the path, so undeliverable paths stay visible."""
+        ``validate_media_delivery_path`` accepts the path, so undeliverable paths stay visible.
+        Text without directives passes through untouched: streamed frames must stay prefix-stable,
+        and trimming a chunk's trailing space would drop it from what the user sees."""
+        if not text or not _has_media_directives(text):
+            return text
         return BasePlatformAdapter._strip_delivered_media_text(text).rstrip()
 
     @staticmethod
