@@ -33,6 +33,19 @@ _AUTO_PINNED_HOME = None
 # it while the process's own turns keep single-profile semantics. A contextvar, so it reaches
 # the pool worker together with the home override via ``copy_context()``.
 _MULTIPLEX_CONTEXT: ContextVar[bool] = ContextVar("_MULTIPLEX_CONTEXT", default=False)
+# Fork: set while a caller must build a scope without reading config.yaml (the remote config plane's
+# credential binds its scope inside the profile's first config fetch). The inline secret-source pass
+# then resolves nothing from config; already-hydrated per-home snapshots still apply, as upstream's scope.
+_NO_SOURCE_CONFIG_READ: ContextVar[bool] = ContextVar("_NO_SOURCE_CONFIG_READ", default=False)
+
+
+def build_without_config_reads(fn: Callable[[], Mapping[str, str]]) -> Mapping[str, str]:
+    """Run *fn* (a scope build) with the inline secret-source config read disabled."""
+    token = _NO_SOURCE_CONFIG_READ.set(True)
+    try:
+        return fn()
+    finally:
+        _NO_SOURCE_CONFIG_READ.reset(token)
 
 
 def set_multiplex_active(active: bool) -> None:
@@ -413,14 +426,17 @@ def load_env_file(env_path: Path, *, for_overwrite_check: bool = False) -> dict[
 
 
 def build_profile_secret_scope(hermes_home: Path, *, process_home: Optional[bool] = None,
-                               template_env: Optional[dict[str, str]] = None) -> dict[str, str]:
+                               template_env: Optional[dict[str, str]] = None,
+                               include_process_env: bool = True) -> dict[str, str]:
     """Build an isolated, resolved secret mapping for one profile home.
 
-    Fork layering (lowest first): the process environment (default/process profile only), the
-    shared root ``.env`` (named profiles only), ``<home>/.env``, ``<home>/.op.env`` (fills gaps),
-    then third-party sources resolved against this private mapping, so a named profile's bootstrap
-    credentials never cross profile boundaries. Global vars are dropped — ``get_secret`` reads
-    those from ``os.environ``.
+    Layering (lowest first): the shared root ``.env`` (named profiles, minus channel keys; off with
+    ``HERMES_PROFILES_INHERIT_ROOT_ENV=0``), ``<home>/.env``, ``<home>/.op.env`` (fills gaps), then
+    secret sources resolved against this private mapping, so a named profile's bootstrap credentials
+    never cross profile boundaries. The process env is NOT a layer: the launch profile's env-only keys
+    reach its bodies through ``launch_secret_scope`` / ``owner_secret_scope`` (upstream), and a scope a
+    caller builds for any other home must hold nothing the launch process exported. The process's own
+    profile may still bootstrap its secret sources (``BWS_ACCESS_TOKEN``...) from that env.
 
     *process_home* says whether *hermes_home* is this process's own profile, for a caller that decided
     it by another rule (the plugin host's launcher, by the key remembered for the process's own path);
@@ -428,6 +444,8 @@ def build_profile_secret_scope(hermes_home: Path, *, process_home: Optional[bool
     own profile's ``.env`` templates resolve against in place of the live process env, its dotenv output
     already peeled back (``env_loader.dotenv_lookup_from``); a process-global key keeps the live env's value,
     as ``get_secret`` reads that key from ``os.environ``, and a line naming one sees that value.
+    *include_process_env=False* also withholds the process env from the source bootstrap, for a caller
+    that caches the mapping and already reads the live env first.
     """
     # Launch-only keys are never profile secrets (#135200): get_secret consults
     # _is_global_env first, but direct scope.get readers (e.g. platform_gate_env
@@ -453,21 +471,18 @@ def build_profile_secret_scope(hermes_home: Path, *, process_home: Optional[bool
             is_named_profile = True
     secrets: dict[str, str] = {}
 
-    if not is_named_profile:
-        secrets.update(
-            (name, value)
-            for name, value in os.environ.items()
-            if value and not _is_global_env(name) and not name.startswith("OP_")
-        )
-
     dotenv: dict[str, str] = {}
-    if is_named_profile:
+    if is_named_profile and _profiles_inherit_root_env():
         try:
             from hermes_constants import get_default_hermes_root
 
             root_env = Path(get_default_hermes_root(home)) / ".env"
             if root_env.resolve() != (home / ".env").resolve():
-                dotenv.update(_load(root_env))
+                # Fork: shared API keys are inherited, a messaging-channel credential never is
+                # (one bot token serves one gateway; see is_root_inherited_channel_key).
+                from hermes_cli.profile_channels import is_root_inherited_channel_key
+                dotenv.update((k, v) for k, v in _load(root_env).items()
+                              if not is_root_inherited_channel_key(k))
         except Exception:
             pass
     dotenv.update(_load(home / ".env"))
@@ -483,10 +498,18 @@ def build_profile_secret_scope(hermes_home: Path, *, process_home: Optional[bool
         from hermes_cli.env_loader import _load_secrets_config
         from agent.secret_sources.registry import apply_all
 
-        sources_cfg = _load_secrets_config(home)
+        sources_cfg = {} if _NO_SOURCE_CONFIG_READ.get() else _load_secrets_config(home)
+        source_env = secrets
+        if include_process_env and not is_named_profile and _owns(home, process_home):
+            # Fork: the process's OWN profile bootstraps its sources from the shell / unit env (a
+            # BWS_ACCESS_TOKEN exported, not written to .env), as load_hermes_dotenv does at startup.
+            # Only what the sources resolve enters the scope, never the env itself.
+            source_env = {**{k: v for k, v in os.environ.items() if v and not _is_global_env(k)}, **secrets}
         report = apply_all(
-            sources_cfg, home, environ=secrets, scoped=is_named_profile
+            sources_cfg, home, environ=source_env, scoped=is_named_profile
         )
+        if source_env is not secrets:
+            secrets.update((k, source_env[k]) for k in report.provenance if k in source_env)
         registry_resolved.update(report.provenance)
     except Exception:
         sources_cfg = {}
@@ -571,8 +594,11 @@ def build_profile_secret_scope(hermes_home: Path, *, process_home: Optional[bool
     except Exception:
         pass
 
+    # Process-global names from sources/snapshots are dropped (get_secret reads os.environ for them);
+    # the profile's own .env lines stay, as upstream's scope keeps them (API_SERVER_ENABLED in a
+    # sibling's .env must reach its restarted gateway). Launch-only keys were never loaded.
     for key in list(secrets):
-        if _is_global_env(key):
+        if _is_global_env(key) and key not in dotenv:
             secrets.pop(key, None)
     # The DEFAULT profile's config.yaml allow_all_users grant lives only in os.environ (bridged by
     # gateway.config_loader); scoped gate readers under multiplex never fall to os.environ, so seed it
@@ -595,6 +621,16 @@ def build_profile_secret_scope(hermes_home: Path, *, process_home: Optional[bool
     _expand_dotenv_templates(secrets, hermes_home, {**dotenv, **managed}, process_home=process_home,
                              template_env=template_env)
     return secrets
+
+
+def _profiles_inherit_root_env() -> bool:
+    """Fork: named profiles layer the shared root ``.env`` under their own (one secret store for every
+    profile), minus messaging-channel keys (``is_root_inherited_channel_key``). On by default because
+    the fork's profiles keep their API keys only in the root ``.env``; ``HERMES_PROFILES_INHERIT_ROOT_ENV=0``
+    restores upstream's per-profile isolation. Read from the process env only, so a profile's own
+    ``.env`` can never change it."""
+    value = (os.environ.get("HERMES_PROFILES_INHERIT_ROOT_ENV") or "").strip().lower()
+    return value not in {"0", "false", "no", "off"}
 
 
 def _owns(hermes_home: Path, process_home: Optional[bool]) -> bool:

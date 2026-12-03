@@ -456,9 +456,14 @@ def test_a_403_deferral_tied_with_a_reclaim_still_spawns_once_the_plane_is_back(
 def test_an_unreadable_profile_config_is_left_to_the_owner_not_refused(dispatch_profile, monkeypatch):
     """Broken YAML with no last-good copy must not read as an empty config: with a managed overlay naming
     a public custom route, that would be refused as "No model configured" and spend the retry budget."""
-    from hermes_cli import managed_scope
+    from hermes_cli import kanban_db_dispatch as dispatch, managed_scope
 
     profile, spawned = dispatch_profile
+    # Fork (#243): the dispatcher's separate terminal-policy probe fails CLOSED on an unparseable
+    # profile config (it cannot tell whether the worker is remote, so it must not hand it host paths).
+    # That stricter gate is out of scope here; pin a local backend so only the model preflight decides.
+    monkeypatch.setattr(dispatch, "_resolve_worker_terminal_config",
+                        lambda *a, **k: ("local", False, None, False))
     route = {"provider": "custom", "base_url": "https://llm.example.test/v1"}
     monkeypatch.setattr(managed_scope, "apply_managed_overlay", lambda config: {**config, "model": dict(route)})
     task_id, result, row, _, _ = _dispatch(profile, "model: [unclosed\n")

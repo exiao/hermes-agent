@@ -653,7 +653,11 @@ class TestMemoryBatch:
             store=store,
         ))
         assert result["success"] is False
-        assert "600/500 chars" in result["error"]
+        # A one-item add batch is the advertised single add: upstream answers it with the
+        # legacy add's over-budget wording (current usage, entry size, exact overage).
+        assert "Memory at 0/500 chars" in result["error"]
+        assert "(600 chars)" in result["error"]
+        assert "exceed the limit by 100 chars" in result["error"]
         assert len(store.memory_entries) == 0
 
     def test_batch_new_text_alias_for_content(self, store):

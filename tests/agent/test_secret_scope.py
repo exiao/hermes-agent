@@ -383,10 +383,8 @@ class TestEnvFileParsing:
 
     def test_build_profile_secret_scope(self, tmp_path):
         (tmp_path / ".env").write_text("ANTHROPIC_API_KEY=sk-profile\n")
-        # tmp_path is a default/root home (parent != "profiles"), so its scope
-        # additionally seeds the process-owner's own os.environ (below .env) —
-        # assert the .env contract rather than exact dict equality, which would
-        # be a change-detector against the ambient shell environment.
+        # Assert the .env contract rather than exact dict equality, which would be a
+        # change-detector against managed-scope / bridged entries the build may add.
         scope = ss.build_profile_secret_scope(tmp_path)
         assert scope["ANTHROPIC_API_KEY"] == "sk-profile"
 
@@ -570,7 +568,9 @@ class TestEnvFileParsing:
             "    auto_install: false\n",
             encoding="utf-8",
         )
-        # Token comes from the shell env, NOT from .env.
+        # Token comes from the shell env, NOT from .env. tmp_path is this process's own
+        # (default) profile: only that home may bootstrap its sources from the process env.
+        monkeypatch.setenv("HERMES_HOME", str(tmp_path))
         monkeypatch.setenv("BWS_ACCESS_TOKEN", "bws-shell-default")
 
         import agent.secret_sources.bitwarden as bw
@@ -726,10 +726,12 @@ class TestEnvFileParsing:
         assert "LEGACY_KEY" not in scope
 
     def test_named_profile_inherits_shared_root_env(self, tmp_path, monkeypatch):
-        """A named profile with an empty (or partial) .env still sees shared
-        root ~/.hermes/.env secrets in its scope — mirroring load_hermes_dotenv's
-        root-then-profile merge. Without this, /model provider detection (which
-        reads through get_secret) would miss a shared root OPENAI_API_KEY."""
+        """With the fork default (switch on), a named profile
+        with an empty (or partial) .env still sees shared root ~/.hermes/.env
+        secrets in its scope — mirroring load_hermes_dotenv's root-then-profile
+        merge. Without this, /model provider detection (which reads through
+        get_secret) would miss a shared root OPENAI_API_KEY."""
+        monkeypatch.delenv("HERMES_PROFILES_INHERIT_ROOT_ENV", raising=False)  # fork default: on
         # Layout: tmp_path is the root home; tmp_path/profiles/alpha is the
         # named profile. get_default_hermes_root(profile_home) → tmp_path.
         (tmp_path / ".env").write_text(
@@ -747,6 +749,40 @@ class TestEnvFileParsing:
         assert scope.get("OPENAI_API_KEY") == "sk-shared-root"  # inherited
         assert scope.get("SHARED_TOKEN") == "profile-override"  # profile wins
 
+    def test_named_profile_isolated_from_root_env_when_disabled(self, tmp_path, monkeypatch):
+        """HERMES_PROFILES_INHERIT_ROOT_ENV=0 restores upstream's contract: a named
+        profile's scope holds only its own files."""
+        monkeypatch.setenv("HERMES_PROFILES_INHERIT_ROOT_ENV", "0")
+        (tmp_path / ".env").write_text("OPENAI_API_KEY=sk-shared-root\n", encoding="utf-8")
+        profile_home = tmp_path / "profiles" / "alpha"
+        profile_home.mkdir(parents=True)
+        (profile_home / ".env").write_text("SHARED_TOKEN=profile-own\n", encoding="utf-8")
+        scope = ss.build_profile_secret_scope(profile_home)
+        assert "OPENAI_API_KEY" not in scope
+        assert scope.get("SHARED_TOKEN") == "profile-own"
+
+    def test_named_profile_never_inherits_root_channel_credentials(self, tmp_path, monkeypatch):
+        """Shared API keys are inherited; a messaging bot token in the root .env is not."""
+        monkeypatch.delenv("HERMES_PROFILES_INHERIT_ROOT_ENV", raising=False)  # fork default: on
+        (tmp_path / ".env").write_text(
+            "OPENAI_API_KEY=sk-shared-root\nTELEGRAM_BOT_TOKEN=123:root-bot\n", encoding="utf-8")
+        profile_home = tmp_path / "profiles" / "alpha"
+        profile_home.mkdir(parents=True)
+        (profile_home / ".env").write_text("", encoding="utf-8")
+        scope = ss.build_profile_secret_scope(profile_home)
+        assert scope.get("OPENAI_API_KEY") == "sk-shared-root"
+        assert "TELEGRAM_BOT_TOKEN" not in scope
+
+    def test_named_profile_cannot_opt_itself_into_root_env(self, tmp_path, monkeypatch):
+        """The switch is read from the process env only: a profile's own .env
+        naming it never overrides an operator's opt-out."""
+        monkeypatch.setenv("HERMES_PROFILES_INHERIT_ROOT_ENV", "0")
+        (tmp_path / ".env").write_text("OPENAI_API_KEY=sk-shared-root\n", encoding="utf-8")
+        profile_home = tmp_path / "profiles" / "alpha"
+        profile_home.mkdir(parents=True)
+        (profile_home / ".env").write_text("HERMES_PROFILES_INHERIT_ROOT_ENV=1\n", encoding="utf-8")
+        assert "OPENAI_API_KEY" not in ss.build_profile_secret_scope(profile_home)
+
     def test_default_profile_does_not_double_load_root(self, tmp_path):
         """The default/root home resolves its root to itself — no duplicate
         base-layer pass, and its own .env is authoritative."""
@@ -762,12 +798,16 @@ class TestEnvFileParsing:
         (no os.environ fallback) once any scope is installed. A default/process-
         owner profile that supplies a provider key via the shell/systemd env
         rather than .env (e.g. `export OPENAI_API_KEY=...` in the gateway's
-        shell) must NOT lose it — the default scope seeds the owner's os.environ
-        as its lowest layer."""
+        shell) must NOT lose it. Upstream now owns this: every launch-profile
+        body binds ``launch_secret_scope`` (launch env under its .env), while
+        ``build_profile_secret_scope`` stays file-only so no other home can
+        pick the launch env up."""
+        from tui_gateway.launch_profile_policy import launch_secret_scope
+
         # No .env at all: the key lives only in the process/shell environment.
         monkeypatch.setenv("OPENAI_API_KEY", "sk-shell-default")
-        scope = ss.build_profile_secret_scope(tmp_path)
-        assert scope.get("OPENAI_API_KEY") == "sk-shell-default"
+        assert launch_secret_scope(tmp_path).get("OPENAI_API_KEY") == "sk-shell-default"
+        assert "OPENAI_API_KEY" not in ss.build_profile_secret_scope(tmp_path)
 
     def test_default_profile_env_file_overrides_shell(self, tmp_path, monkeypatch):
         """The os.environ seed is the LOWEST layer — a value in .env still wins
@@ -778,6 +818,8 @@ class TestEnvFileParsing:
         monkeypatch.setenv("OPENAI_API_KEY", "sk-shell-default")
         scope = ss.build_profile_secret_scope(tmp_path)
         assert scope.get("OPENAI_API_KEY") == "sk-from-dotenv"
+        from tui_gateway.launch_profile_policy import launch_secret_scope
+        assert launch_secret_scope(tmp_path).get("OPENAI_API_KEY") == "sk-from-dotenv"
 
     def test_named_profile_does_not_seed_process_env(self, tmp_path, monkeypatch):
         """A NAMED profile is a hard isolation boundary: it must never borrow a

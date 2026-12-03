@@ -550,6 +550,12 @@
     "kind": "bare_which"
   },
   {
+    "path": "tools/vision_tools.py",
+    "symbol": "_extract_stream_to_file",
+    "kind": "bare_which",
+    "reason": "fork: optional yt-dlp for streaming-URL video_analyze; PATH-only by design (a user-installed CLI, never a managed runtime); absent means the tool tells the user to install it"
+  },
+  {
     "path": "tools/vision_tools_image_prep.py",
     "symbol": "_rasterize_svg_to_png",
     "kind": "bare_which"

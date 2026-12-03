@@ -170,6 +170,7 @@ def test_profile_inherits_root_env_secret(tmp_path, monkeypatch):
     (and should not) duplicate shared secrets. Validates the durable
     "one .env, every profile references it" fix.
     """
+    monkeypatch.delenv("HERMES_PROFILES_INHERIT_ROOT_ENV", raising=False)  # fork default: on
     root = tmp_path / ".hermes"
     root.mkdir()
     (root / ".env").write_text("CPE_GITHUB_TOKEN=tok-from-root\n", encoding="utf-8")
@@ -194,6 +195,7 @@ def test_profile_inherits_root_env_secret(tmp_path, monkeypatch):
 
 def test_profile_env_overrides_root_env(tmp_path, monkeypatch):
     """A profile may override a root value in its own .env (profile wins)."""
+    monkeypatch.delenv("HERMES_PROFILES_INHERIT_ROOT_ENV", raising=False)  # fork default: on
     root = tmp_path / ".hermes"
     root.mkdir()
     (root / ".env").write_text("OPENAI_BASE_URL=https://root.example/v1\n", encoding="utf-8")
@@ -353,6 +355,7 @@ def test_symlinked_profile_still_loads_shared_root_env(tmp_path, monkeypatch):
     <root>/.env BEFORE the profile's own .env even when the profile dir is a
     symlink to storage outside the root.
     """
+    monkeypatch.delenv("HERMES_PROFILES_INHERIT_ROOT_ENV", raising=False)  # fork default: on
     root = tmp_path / ".hermes"
     (root / "profiles").mkdir(parents=True)
     (root / ".env").write_text("CPE_GITHUB_TOKEN=shared-root-secret\n", encoding="utf-8")
@@ -939,6 +942,7 @@ def test_dotenv_published_dashboard_session_token_still_reloads(tmp_path, monkey
 
 def test_expanded_profile_loads_shared_layers_without_reload_growth(tmp_path, monkeypatch):
     """The fork's root layer participates in upstream's one-pass interpolation."""
+    monkeypatch.delenv("HERMES_PROFILES_INHERIT_ROOT_ENV", raising=False)  # fork default: on
     root = tmp_path / "deployment"
     profile = root / "profiles" / "worker"
     profile.mkdir(parents=True)

@@ -2313,8 +2313,7 @@ os.environ["HERMES_QUIET"] = "1"  # gateway runs quiet: no debug output, cwd use
 from gateway.cwd_placeholder import CWD_PLACEHOLDERS, resolve_placeholder_terminal_cwd
 
 from gateway.config import (
-    ChannelOverride, Platform, GatewayConfig, PlatformConfig, PORT_BINDING_PLATFORM_VALUES,
-    _getenv, load_gateway_config)
+    ChannelOverride, Platform, GatewayConfig, PlatformConfig, _getenv, load_gateway_config)
 from gateway.session import (
     AsyncSessionStore, SessionStore, SessionSource, SessionContext, build_session_key,
     profile_from_session_key_namespace)
@@ -3614,7 +3613,8 @@ def _progress_build_message_with_display_rules(self, tool_name, preview, args):
     from gateway.display_config import resolve_display_setting
 
     ctx = self._ctx
-    user_config = ctx.user_config if isinstance(ctx.user_config, dict) else {}
+    user_config = getattr(ctx, "user_config", None)  # a bare progress ctx carries no config
+    user_config = user_config if isinstance(user_config, dict) else {}
     display = user_config.get("display") or {}
     if not isinstance(display, dict):
         display = {}
@@ -3733,44 +3733,13 @@ class GatewayRunner(
         body = (enriched_text or text).strip() if successful_transcripts else text
         return format_reply_pointer(event, body) if body else ""
 
-    def _adapter_for_source(self, source: Optional[SessionSource]):
-        """Resolve relay provenance before native transport provenance, then fail closed by profile."""
-        if source is None:
-            return None
-        # A retained transport identity is stronger than a reconstructed
-        # profile stamp (and may itself be the Relay adapter).
-        owner = self._transport_owner(source)
-        if owner is not None:
-            return owner[0]
-        if getattr(source, "delivered_via_upstream_relay", False) is True:
-            return self._primary_adapters().get(Platform.RELAY)
-
-        platform = getattr(source, "platform", None)
-        profile = str(getattr(source, "profile", None) or "").strip() or None
-        # Port-binding listeners are default-owned and serve routed profiles
-        # through one shared adapter; they are the intentional exception to
-        # the secondary-profile fail-closed rule.
-        if getattr(platform, "value", platform) in PORT_BINDING_PLATFORM_VALUES:
-            return self._primary_adapters().get(platform)
-
-        if profile:
-            profile_adapters = self._profile_adapters_map()
-            if profile in profile_adapters:
-                return profile_adapters[profile].get(platform)
-            # Prefer upstream's renamed launch-time identity, but retain the
-            # fork's old attribute for partial runners and integrations built
-            # before the decomposition.  Never consult a scoped live identity
-            # when either captured value exists.
-            primary_profile = (
-                getattr(self, "_primary_profile_name", None)
-                or getattr(self, "_owner_profile_name", None)
-            )
-            if primary_profile is None:
-                active_profile = getattr(self, "_active_profile_name", None)
-                primary_profile = active_profile() if callable(active_profile) else "default"
-            if profile != primary_profile:
-                return None
-        return self._primary_adapters().get(platform)
+    def _adapter_for_source(self, source):
+        """The adapter that owns *source* for the session authority (admission checks, canonical
+        automation, native route checks, recovery bindings). Main split the old resolver into the
+        intake and delivery seams; the authority needs the answering adapter, so this is the
+        delivery seam under its historical name. (The fork's own resolver predated the split: it
+        skipped the detached-conversation rule and sent an old conversation's replies to the chat.)"""
+        return self._delivery_adapter_for(source)
 
     async def _load_transcript_for_source(self, session_id: str, source: SessionSource) -> list:
         """Read a routed conversation from the same profile store that owns its writes."""

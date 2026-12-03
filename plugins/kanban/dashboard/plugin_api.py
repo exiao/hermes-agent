@@ -39,7 +39,6 @@ from hermes_cli import kanban_db_notify as kbn
 from hermes_cli import kanban_db_dispatch as kbd
 from hermes_cli import kanban_db_workspace as kbw
 from hermes_cli import kanban_diagnostics as kd
-from hermes_cli.sqlite_util import chunked_sqlite_params as _sqlite_chunks
 from hermes_cli.kanban_db import KANBAN_ATTACHMENT_MAX_BYTES, _collision_free_path, _safe_attachment_name
 
 log = logging.getLogger(__name__)
@@ -47,6 +46,15 @@ log = logging.getLogger(__name__)
 router = APIRouter()
 
 _SQLITE_IN_CHUNK_SIZE = 500
+
+
+def _sqlite_chunks(values, size: int = _SQLITE_IN_CHUNK_SIZE):
+    """SQLite-host-parameter-safe slices of a large ``IN`` list (kept local: the plugin stays on
+    the published plugin API instead of importing ``hermes_cli.sqlite_util``)."""
+    for i in range(0, len(values), size):
+        yield values[i:i + size]
+
+
 _SQLITE_INT_MIN = -(2**63)
 _SQLITE_INT_MAX = 2**63 - 1
 
@@ -225,7 +233,6 @@ def _compute_task_diagnostics(
     Uses ``hermes_cli.kanban_diagnostics`` — see that module for the
     rule definitions.
     """
-    from hermes_cli import kanban_diagnostics as kd
     from hermes_cli.config import load_config
 
     diag_config = kd.config_from_runtime_config(load_config())
@@ -875,7 +882,14 @@ def _compute_board(
         columns[col].append(d)
 
     # Stable per-column ordering already applied by list_tasks
-    # (priority DESC, created_at ASC), keep as-is.
+    # (priority DESC, created_at ASC), keep as-is. The done column is
+    # history: newest-completed first. The window query orders the RAW
+    # column, where SQLite ranks any TEXT above every INTEGER, so a
+    # non-integer completed_at left by a writer that bypassed complete_task
+    # would jump the queue; re-sort on the coerced epoch (garbage -> None ->
+    # last). Two stable sorts compose into "completed_at DESC NULLS LAST, id DESC".
+    columns["done"].sort(key=lambda d: d["id"], reverse=True)
+    columns["done"].sort(key=lambda d: (d["completed_at"] is None, -(d["completed_at"] or 0)))
 
     # List of known tenants for the UI filter dropdown.
     tenants = [

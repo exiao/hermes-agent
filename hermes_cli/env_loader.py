@@ -753,6 +753,7 @@ def _release_bridge_claim(name: str) -> None:
 
 def _load_dotenv_with_fallback(
     path: Path, *, override: bool, load_pass: int | None = None, managed: bool = False,
+    skip: Callable[[str], bool] | None = None,
 ) -> None:
     """Load one dotenv file into ``os.environ`` like ``dotenv.load_dotenv`` — same parser, same
     ``${VAR}`` / ``${VAR:-default}`` / precedence rules — except that ``${VAR}`` resolves against the value
@@ -762,6 +763,8 @@ def _load_dotenv_with_fallback(
     (project, managed) still sees the earlier layer's output, as it always did; only OTHER passes' output
     is peeled. A bare call (``hermes send``'s direct reload) is its own pass."""
     assignments = _parse_dotenv_file(path)
+    if skip is not None:  # fork: keys this layer must not publish (root .env channel credentials)
+        assignments = [(name, value) for name, value in assignments if not skip(name)]
     with _DOTENV_LOCK:
         if load_pass is None:
             load_pass = next(_DOTENV_PASSES)
@@ -1212,8 +1215,15 @@ def load_hermes_dotenv(
     if project_env_path and project_env_path.exists():
         _sanitize_env_file_if_needed(project_env_path)
 
+    if root_env is not None:
+        from agent.secret_scope import _profiles_inherit_root_env
+        if not _profiles_inherit_root_env():
+            root_env = None
     if root_env and root_env.exists():
-        _load_dotenv_with_fallback(root_env, override=True, load_pass=load_pass)
+        # Shared API keys only: a messaging-channel credential stays with the root profile.
+        from hermes_cli.profile_channels import is_root_inherited_channel_key
+        _load_dotenv_with_fallback(root_env, override=True, load_pass=load_pass,
+                                   skip=is_root_inherited_channel_key)
         loaded.append(root_env)
 
     if has_user_env and _load_user_dotenv(user_env, load_pass=load_pass):

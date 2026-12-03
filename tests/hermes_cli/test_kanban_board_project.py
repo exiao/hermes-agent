@@ -104,8 +104,7 @@ def test_create_task_explicit_scratch_beats_board(fresh_home, tmp_path):
     """#106342: every surface (CLI --workspace scratch, dashboard workspace_kind,
     tool) funnels here; an explicit scratch on a project-scoped board must stay
     scratch, while an omitted kind still inherits the project worktree."""
-    repo = tmp_path / "repo"
-    repo.mkdir()
+    repo = _init_repo(tmp_path / "repo")
     with pdb.connect_closing() as pconn:
         proj_id = pdb.create_project(pconn, name="Widget", primary_path=str(repo))
 

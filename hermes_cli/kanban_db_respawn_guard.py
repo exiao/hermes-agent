@@ -23,6 +23,16 @@ from typing import Optional
 # stem also matched ordinary English words like "author"/"authored"/
 # "authoring"/"authoritative" in worker progress prose, parking a healthy card
 # forever (#117009).
+def _lane_name(name: Any) -> Optional[str]:
+    """Fork: canonical lane id for the own-PR-comment check, safe when ``hermes_cli.profiles`` cannot be
+    imported (dispatch must still run; upstream's dispatch path does not need it). Falls back to the
+    same lowercase rule ``normalize_profile_name`` applies."""
+    try:
+        return _kb._canonical_assignee(name)
+    except (ImportError, ValueError):
+        return str(name).strip().lower() or None
+
+
 _RESPAWN_BLOCKER_RE = re.compile(
     r"\b(quota|rate[\s_\-]?limit|429|403|"
     r"auth|authenticat(?:e|es|ed|ing|ion)|authoriz(?:e|es|ed|ing|ation)|"
@@ -154,7 +164,7 @@ def check_respawn_guard(
     # opened a duplicate permanently prevents blocked babysitters from resuming.
     if row["assignee"] != "pr-babysitter":
         own_lane = {
-            _kb._canonical_assignee(candidate)
+            _lane_name(candidate)
             for candidate in [row["assignee"]]
             + [r["profile"] for r in conn.execute(
                 "SELECT DISTINCT profile FROM task_runs "
@@ -176,14 +186,14 @@ def check_respawn_guard(
             last_assignee = payload.get("assignee") or prior_assignee
             for candidate in (payload.get("from"), payload.get("assignee")):
                 if candidate and str(candidate).strip():
-                    own_lane.add(_kb._canonical_assignee(candidate))
+                    own_lane.add(_lane_name(candidate))
 
         def _own_pr_comment(comment) -> bool:
             body = _kb._lossy_text(comment["body"])
             if not (body and _RESPAWN_GUARD_PR_URL_RE.search(body)):
                 return False
             author = comment["author"]
-            author = _kb._canonical_assignee(author) if author and str(author).strip() else None
+            author = _lane_name(author) if author and str(author).strip() else None
             return author == "worker" or (bool(own_lane) and author in own_lane)
 
         pr_times = [t for t, c in _rows_since(conn, "task_comments", task_id, pr_cutoff, cols=", author, body",

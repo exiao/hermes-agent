@@ -87,7 +87,12 @@ class TestSSHBulkUpload:
         source.write_text("payload")
         remote_base = tmp_path / "remote" / ".hermes"
         mock_env._remote_hermes_home = str(remote_base)
-        monkeypatch.setattr(mock_env, "_build_ssh_command", lambda: ["bash", "-c"])
+        # The stand-in "remote" is this host. Production remotes run GNU tar; a local bsdtar (macOS)
+        # rejects the GNU-only --no-overwrite-dir, which is irrelevant to recreating the root.
+        gnu_tar = "GNU tar" in subprocess.run(["tar", "--version"], capture_output=True, text=True).stdout
+        remote_shell = ["bash", "-c"] if gnu_tar else [
+            "bash", "-c", 'eval "${0/ --no-overwrite-dir/}"']
+        monkeypatch.setattr(mock_env, "_build_ssh_command", lambda: list(remote_shell))
 
         mock_env._ssh_bulk_upload(
             [(str(source), str(remote_base / "skills" / "payload.txt"))]

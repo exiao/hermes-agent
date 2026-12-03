@@ -274,8 +274,21 @@ def test_moa_save_refuses_transient_read_failure_without_losing_config(tmp_path,
     real_load = utils.fast_safe_load
     failed_reads = []
 
+    def _secret_scope_read():
+        # Fork: entering the request's profile scope builds the secret scope, which reads
+        # config.yaml's ``secrets:`` section (fail-open). That read is not the save path's
+        # read-before-write, so the one-shot failure must land on the handler's own read.
+        import sys
+        frame = sys._getframe(2)
+        while frame is not None:
+            if frame.f_code.co_name == "_load_secrets_config":
+                return True
+            frame = frame.f_back
+        return False
+
     def fail_once(stream):
-        if getattr(stream, "name", None) == str(config_path) and not failed_reads:
+        if (getattr(stream, "name", None) == str(config_path) and not failed_reads
+                and not _secret_scope_read()):
             failed_reads.append(str(config_path))
             raise OSError(errno.EMFILE, "Too many open files")
         return real_load(stream)

@@ -2361,6 +2361,9 @@ def test_child_filed_by_another_profile_keeps_parent_project_only_in_its_workspa
     repo, other = tmp_path / "governed-repo", tmp_path / "unrelated-repo"
     repo.mkdir()
     other.mkdir()
+    # A worktree-anchored project must point at a real git repo (fork: create_task
+    # validates the project primary path up front instead of failing at dispatch).
+    _init_worktree_ready_repo(repo)
     monkeypatch.setenv("HERMES_KANBAN_DB", str(tmp_path / "kanban.db"))
     monkeypatch.setattr(_Path, "home", lambda: tmp_path)
     for name in ("home-owner", "home-filer"):

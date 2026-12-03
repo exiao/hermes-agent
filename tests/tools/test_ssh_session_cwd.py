@@ -65,10 +65,16 @@ def test_late_registration_keeps_file_execution_in_backend_namespace(
 
 @pytest.mark.parametrize("env_type, raw_cwd, backend_cwd", CASES)
 def test_recorded_session_cwd_is_coerced_without_changing_explicit_remote_workdir(
-    env_type, raw_cwd, backend_cwd
+    env_type, raw_cwd, backend_cwd, monkeypatch
 ):
     task_id = "session-example"
     terminal_tool.record_session_cwd(task_id, raw_cwd)
+    if env_type == "local":
+        # Fork: a local record whose directory no longer exists is dropped; the fake
+        # host home is a namespace fixture, not a real dir, so report it as existing.
+        import os.path as _osp
+        real_isdir = _osp.isdir
+        monkeypatch.setattr(_osp, "isdir", lambda p: p == raw_cwd or real_isdir(p))
 
     assert terminal_tool._resolve_command_cwd(
         workdir=None,

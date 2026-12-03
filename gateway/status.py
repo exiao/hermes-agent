@@ -1098,7 +1098,10 @@ def _runtime_status_write_transaction(path: Path):
         return
     with _runtime_status_write_lock:
         path.parent.mkdir(parents=True, exist_ok=True)
-        handle = open(path.with_name(_RUNTIME_STATUS_LOCK_FILE), "a+", encoding="utf-8")
+        # By fd, not builtins.open: the lock is process plumbing, not a file the caller reads, and
+        # this keeps it invisible to code (and tests) that wrap or count open() handles.
+        fd = os.open(path.with_name(_RUNTIME_STATUS_LOCK_FILE), os.O_RDWR | os.O_CREAT | os.O_APPEND, 0o644)
+        handle = os.fdopen(fd, "a+", encoding="utf-8")
         try:
             if _IS_WINDOWS:
                 handle.seek(0, os.SEEK_END)

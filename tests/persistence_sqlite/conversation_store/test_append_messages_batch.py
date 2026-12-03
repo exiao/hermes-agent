@@ -133,8 +133,8 @@ class TestAppendMessagesBatch:
         """Compaction must not deduplicate against the rows it just archived."""
         message = {"role": "user", "content": "retained tail", "timestamp": 123.0}
 
-        assert db.append_messages_batch("sess-batch", [message]) == 1
-        assert db.archive_and_compact("sess-batch", [message]) == 1
+        assert append_messages_batch(db, "sess-batch", [message]) == 1
+        assert messages_store.archive_and_compact(db, "sess-batch", [message]) == 1
 
         rows = db._conn.execute(
             "SELECT active, compacted FROM messages WHERE session_id = ? ORDER BY id",

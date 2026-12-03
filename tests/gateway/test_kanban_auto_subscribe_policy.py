@@ -6,6 +6,16 @@ import pytest
 
 
 @pytest.fixture(autouse=True)
+def alice_is_a_profile(monkeypatch):
+    """The fork rejects a create whose ``--assignee`` names no profile on disk (kanban_db.validate_assignee),
+    so the assignee these tests use must be a known profile lane."""
+    from hermes_cli import kanban_db as kb
+
+    real = kb.list_profiles_on_disk
+    monkeypatch.setattr(kb, "list_profiles_on_disk", lambda: sorted({*real(), "alice"}))
+
+
+@pytest.fixture(autouse=True)
 def reset_multiplex():
     from agent.secret_scope import set_multiplex_active
 
@@ -63,7 +73,10 @@ async def test_slash_create_respects_profile_auto_subscribe_policy(tmp_path, mon
             if not enabled:
                 # The automatic opt-out must still allow an explicit passive
                 # subscription, without turning it into an agent wake.
-                event.text = f"/kanban notify-subscribe {task.id} --platform telegram --chat-id chat1"
+                # Fork (#280): a fresh route-ready subscription defaults to notify+wake, so the
+                # passive one names its mode, as the fork's own passive-subscription tests do.
+                event.text = (f"/kanban notify-subscribe {task.id} --platform telegram --chat-id chat1"
+                              " --delivery-mode notify")
                 await runner._handle_kanban_command(event)
                 with kbc.connect() as conn:
                     subs = kbn.list_notify_subs(conn, task.id)

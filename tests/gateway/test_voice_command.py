@@ -669,7 +669,12 @@ class TestVoiceChannelCommands:
         secondary_adapter._client.get_channel = MagicMock(return_value=AsyncMock())
 
         runner.adapters[Platform.DISCORD] = default_adapter
+        # Per-profile adapter maps only exist on a multiplexed gateway; a standalone one owns a
+        # single adapter per platform (GatewayAuthzMixin._intake_adapter_for).
+        from gateway.config import GatewayConfig
+        runner.config = GatewayConfig(multiplex_profiles=True)
         runner._profile_adapters = {"analyst": {Platform.DISCORD: secondary_adapter}}
+        runner._resolve_profile_home_for_source = lambda _source: runner._VOICE_MODE_PATH.parent
 
         event = self._make_discord_event()
         event.source.platform = Platform.DISCORD
@@ -704,12 +709,8 @@ class TestVoiceChannelCommands:
         default_adapter.handle_message = AsyncMock()
         runner.adapters[Platform.DISCORD] = default_adapter
 
-        bound_adapter = AsyncMock()
-        bound_adapter._voice_text_channels = {111: 123}
-        bound_adapter._voice_sources = {}
-        bound_adapter._client = MagicMock()
-        bound_adapter._client.get_channel = MagicMock(return_value=AsyncMock())
-        bound_adapter.handle_message = AsyncMock()
+        # A programmatic-join adapter (text channel 123, no join source), upstream's voice shape.
+        bound_adapter = _unbound_voice_adapter()
 
         await runner._handle_voice_channel_input(
             111, 42, "Hello from VC", adapter=bound_adapter

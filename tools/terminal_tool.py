@@ -130,7 +130,11 @@ def _create_environment(*, env_type: str, image: str, cwd: str, timeout: int,
 
 def _create_configured_env(config: dict[str, Any], env_type: str, *, image: str, cwd: str,
                            timeout: int, task_id: str, host_cwd: Optional[str], local_config=None):
-    from terminal_backends.backends import _ssh_config_from_config
+    from terminal_backends.backends import _local_config_from_config, _ssh_config_from_config
+    if local_config is None and env_type == "local":
+        # Every caller (terminal tool, file tools, lazy bring-up) must honor
+        # TERMINAL_LOCAL_PERSISTENT, as upstream's shared creator does.
+        local_config = _local_config_from_config(config)
     return _create_environment(
         env_type=env_type, image=image, cwd=cwd, timeout=timeout,
         ssh_config=_ssh_config_from_config(config) if env_type == "ssh" else None,

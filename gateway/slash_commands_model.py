@@ -68,6 +68,13 @@ async def _persist_model_switch_to_config(result, config_path) -> None:
     await asyncio.to_thread(persist_model_selection, result, config_path)
 
 
+def _profile_home_kw(profile_home) -> dict:
+    """Fork (#100): ``_perform_model_switch`` scopes ``switch_model`` to the routed profile when the
+    gateway multiplexes. Passed only when there is a profile home, so the upstream
+    ``(ctx, raw_input, explicit_provider, source)`` seam is unchanged everywhere else."""
+    return {"profile_home": profile_home} if profile_home is not None else {}
+
+
 @dataclasses.dataclass
 class _ModelSwitchContext:
     """Everything a /model switch needs beyond the target: current route + persistence policy."""
@@ -544,7 +551,7 @@ class GatewayModelCommandsMixin:
             async def _picker_switch(model_id: str, provider_slug: str) -> str:
                 # The picker callback binds the raw event source (pre-normalization).
                 result, error = await self._perform_model_switch(
-                    ctx, model_id, provider_slug, event.source, profile_home=profile_home)
+                    ctx, model_id, provider_slug, event.source, **_profile_home_kw(profile_home))
                 if error is not None:
                     return error
                 return await self._commit_model_switch(result, ctx, source=event.source, picker=True)
@@ -676,7 +683,7 @@ class GatewayModelCommandsMixin:
         if not request.target and not request.explicit_provider:
             return await self._model_listing_reply(event, ctx, profile_home)
         result, error = await self._perform_model_switch(
-            ctx, request.target, request.explicit_provider, source, profile_home=profile_home)
+            ctx, request.target, request.explicit_provider, source, **_profile_home_kw(profile_home))
         if error is not None:
             return error
         guard_fired, guard_reply = await self._model_selection_guard_reply(event, ctx, result)

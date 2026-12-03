@@ -921,9 +921,10 @@ class GatewaySessionCommandsMixin:
         return "\n".join(_manual_compression_reply_lines(summary, compressor, request.focus_topic))
 
     async def _build_manual_compression_agent(
-        self, session_id: str, model, runtime_kwargs: dict, source: SessionSource
+        self, session_id: str, model, runtime_kwargs: dict, source: Optional[SessionSource] = None
     ):
-        """Build the throwaway AIAgent that performs a manual /compress rewrite of *session_id*."""
+        """Build the throwaway AIAgent that performs a manual /compress rewrite of *session_id*.
+        Fork: *source* stamps the chat identity on the continuation row a rotation creates."""
         from run_agent import AIAgent
         from gateway.run import _GATEWAY_HYGIENE_PLATFORM, _seed_hygiene_system_prompt
         from agent.prompt_caching import refresh_auto_cache_ttl
@@ -951,9 +952,10 @@ class GatewaySessionCommandsMixin:
         tmp_agent = AIAgent(**runtime_kwargs, model=model, max_iterations=4, quiet_mode=True,
                             skip_memory=not _checkpoint_required, enabled_toolsets=["memory"],
                             session_id=session_id,
-                            user_id=source.user_id, chat_id=source.chat_id,
-                            chat_name=source.chat_name, chat_type=source.chat_type,
-                            thread_id=source.thread_id,
+                            **({} if source is None else dict(
+                                user_id=source.user_id, chat_id=source.chat_id,
+                                chat_name=source.chat_name, chat_type=source.chat_type,
+                                thread_id=source.thread_id)),
                             persistence=getattr(self, "persistence", None))
         _seed_hygiene_system_prompt(tmp_agent, session_row)
         # Real platform during construction (context engines bind correctly); the stamp afterwards

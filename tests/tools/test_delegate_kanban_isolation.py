@@ -376,7 +376,9 @@ def test_child_marker_does_not_persist_into_shared_bash_snapshot(monkeypatch, tm
         # 1. A genuine delegate_task child still receives the marker.
         with delegated_child_context():
             child = env.execute(probe)
-        assert "MARKER=[1]" in child["output"], child
+        # The marker's value is the lineage's fenced board root (a path, "1" when it
+        # cannot be resolved); any non-empty value marks the child.
+        assert "MARKER=[unset]" not in child["output"] and "MARKER=[" in child["output"], child
 
         # 2. The very next top-level command must NOT inherit it via the
         #    snapshot the child just wrote.

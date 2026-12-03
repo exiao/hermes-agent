@@ -616,9 +616,9 @@ caption
         runner._resolve_session_agent_runtime = lambda **kwargs: ("model", {"api_key": "key"})
         runner._resolve_session_reasoning_config = lambda **kwargs: None
         runner._load_service_tier = lambda: None
-        runner._resolve_turn_agent_config = lambda prompt, model, runtime: {"model": model, "runtime": runtime}
+        runner._resolve_turn_agent_config = lambda prompt, model, runtime, tier=None: {"model": model, "runtime": runtime}
         runner._run_in_executor_with_context = run_inline
-        runner._cleanup_agent_resources = lambda agent: None
+        runner._cleanup_agent_resources = lambda agent, **_kw: None
         monkeypatch.setattr("gateway.run._load_gateway_config", lambda: {"agent": {}})
         # Media roots resolve under HOME; keep them inside the test's tmp dir (home I/O guard).
         monkeypatch.setenv("HOME", str(tmp_path))

@@ -419,6 +419,11 @@ def _hermetic_environment(tmp_path, tmp_path_factory, monkeypatch):
     # extras tests override this var in both directions.
     monkeypatch.setenv("HERMES_DISABLE_LAZY_INSTALLS", "1")
 
+    # Fork: named profiles inherit the root .env by default (agent/secret_scope.py). Upstream's
+    # suite asserts strict per-profile isolation, so run it with the fork switch off; the fork's
+    # own tests in tests/agent/test_secret_scope.py turn it back on.
+    monkeypatch.setenv("HERMES_PROFILES_INHERIT_ROOT_ENV", "0")
+
     # 5. Reset plugin singleton so tests don't leak plugins from
     #    ~/.hermes/plugins/ (which, per step 3, is now empty — but the
     #    singleton might still be cached from a previous test).

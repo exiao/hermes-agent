@@ -1280,7 +1280,8 @@ def _slug_from_git_remote(workspace_path: Optional[str]) -> Optional[str]:
     try:
         remote = subprocess.run(
             ["git", "-C", str(repo_root), "remote", "get-url", "origin"],
-            capture_output=True, text=True, timeout=10, check=False,
+            capture_output=True, text=True, encoding="utf-8", errors="replace",
+            timeout=10, check=False,
         )
     except (subprocess.SubprocessError, OSError):
         return None
@@ -2346,11 +2347,18 @@ def _has_sticky_block(conn: sqlite3.Connection, task_id: str) -> bool:
 def _dependency_wait_should_park(conn: sqlite3.Connection, task_id: str) -> bool:
     """Keep a dependency-wait parked until the graph shows real progress."""
     wait = conn.execute(
-        "SELECT id FROM task_events WHERE task_id = ? "
+        "SELECT id, payload FROM task_events WHERE task_id = ? "
         "AND kind = 'dependency_wait' ORDER BY id DESC LIMIT 1",
         (task_id,),
     ).fetchone()
     if wait is None:
+        return False
+    wait_payload = _json_dict(wait["payload"])
+    if (wait_payload.get("kind") != "dependency"
+            and wait_payload.get("reason") in {"parent_not_done", "parent_reopened"}):
+        # A structural wait (create/link/claim parked the card behind a parent that was
+        # still open) cannot be the no-parent / already-terminal loop this guard stops:
+        # recompute_ready's own all-parents-terminal check is the whole gate.
         return False
     wait_id = wait["id"]
 

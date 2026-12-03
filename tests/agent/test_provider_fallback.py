@@ -99,6 +99,9 @@ class TestFallbackChainAdvancement:
         )
         agent.model = "gpt-5.6-sol"
         agent.provider = "openai-codex"
+        # Fork: switch notices are buffered unless ``agent.announce_fallback`` is on; this test
+        # covers the live notice that flag turns on (the buffered default: test_announce_fallback.py).
+        agent._announce_fallback = True
         shown = []
         agent.status_callback = lambda kind, text: shown.append((kind, str(text)))
         clients = [

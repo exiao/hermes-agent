@@ -2442,6 +2442,12 @@ class _FireAudit:
 
 
 
+# Fork (#264): ``(job_id, adapters)`` a firing ``run_job`` hands to the in-process owner's run of
+# the same job, so preflight can honour a live shared adapter across the canonical-owner hop.
+_preflight_adapters: contextvars.ContextVar = contextvars.ContextVar(
+    "cron_preflight_adapters", default=None)
+
+
 def run_job(
     job: dict, *, defer_agent_teardown: Optional[list] = None, extra_prompt: Optional[str] = None,
     cancel_event: Optional[_CancelEventLike] = None, execution_id: Optional[str] = None,
@@ -2468,8 +2474,20 @@ def run_job(
         owner_execution = None
     if not job.get("no_agent") and owner_execution is None:
         from cron.scheduler_authority import run_canonical_job
-        return run_canonical_job(job, extra_prompt=extra_prompt, cancel_event=cancel_event,
-                                 execution_id=execution_id)
+        # Fork (#264): the live adapter map cannot ride the admission payload, but an in-process
+        # owner runs this fire under a copy of this context, so its preflight still sees the shared
+        # adapters. A remote owner never gets them and keeps the strict credential check.
+        _token = _preflight_adapters.set((job['id'], adapters)) if adapters is not None else None
+        try:
+            return run_canonical_job(job, extra_prompt=extra_prompt, cancel_event=cancel_event,
+                                     execution_id=execution_id)
+        finally:
+            if _token is not None:
+                _preflight_adapters.reset(_token)
+    if adapters is None:
+        _carried = _preflight_adapters.get()
+        if _carried is not None and _carried[0] == job['id']:
+            adapters = _carried[1]
     job_id = job["id"]
     job_name = str(job.get("name") or job.get("prompt") or job_id or "cron job")
 
@@ -2498,8 +2516,10 @@ def run_job(
         jc = _load_cron_job_config(job, job_id, job_name)
         _cfg = jc.cfg
         model = jc.model
+        # Fork (#264): only a caller with live adapters passes them, so the upstream positional
+        # seam (tests stub it as ``lambda *_``) stays intact for every adapter-less fire.
         setup = _resolve_cron_agent_setup(
-            job, job_id, job_name, jc, adapters=adapters,
+            job, job_id, job_name, jc, **({"adapters": adapters} if adapters is not None else {}),
         )
         if setup.blocked is not None:
             return setup.blocked

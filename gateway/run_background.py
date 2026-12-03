@@ -120,7 +120,10 @@ class GatewayBackgroundMixin:
 
             result = await self._run_in_executor_with_context(run_sync)
 
-            response = result.get("final_response", "") if result else ""
+            # Fork: a send_file/TTS artifact the model did not echo still reaches the chat (the
+            # shared auto-append rules the foreground turn uses; no-op on a missing result).
+            from gateway.run import _append_missing_auto_media_tags_to_result
+            response = _append_missing_auto_media_tags_to_result(result, history_offset=0) if result else ""
             if not response and result and result.get("error"):
                 response = t("gateway.shared.error_prefix", error=result["error"])
             # Fresh conversation, so history_offset=0: every message in the run belongs to this turn.

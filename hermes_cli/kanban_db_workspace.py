@@ -713,6 +713,8 @@ def _worktree_base_ref(repo_root: Path) -> str:
             ["git", "-C", str(repo_root), "symbolic-ref", "refs/remotes/origin/HEAD"],
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=30,
             check=False,
         )
@@ -726,6 +728,8 @@ def _worktree_base_ref(repo_root: Path) -> str:
             ["git", "-C", str(repo_root), "ls-remote", "--symref", "origin", "HEAD"],
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=60,
             check=False,
         )
@@ -755,6 +759,8 @@ def _worktree_base_ref(repo_root: Path) -> str:
                      f"+refs/heads/{branch}:refs/remotes/{candidate}"],
                     capture_output=True,
                     text=True,
+                    encoding="utf-8",
+                    errors="replace",
                     timeout=60,
                     check=False,
                 )
@@ -763,6 +769,8 @@ def _worktree_base_ref(repo_root: Path) -> str:
                  f"{candidate}^{{commit}}"],
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
                 timeout=30,
                 check=False,
             )

@@ -290,22 +290,13 @@ def test_resolve_runtime_provider_anthropic_ignores_stale_aggregator_base_url(mo
 
 def test_resolve_runtime_provider_anthropic_keeps_azure_base_url(monkeypatch):
     """Azure Foundry Anthropic endpoints are not anthropic.com hosts but are a
-    legitimate override — they must survive the stale-URL guard."""
+    legitimate override — they must survive the stale-URL guard.
 
-    class _Entry:
-        access_token = "pool-token"
-        source = "manual"
-        base_url = "https://api.anthropic.com"
-
-    class _Pool:
-        def has_credentials(self):
-            return True
-
-        def select(self, **_kwargs):
-            return _Entry()
-
+    Upstream (#154242) never lets an api.anthropic.com pool row serve a Foundry
+    URL, so the Foundry key (AZURE_ANTHROPIC_KEY) answers here, not the pool."""
     monkeypatch.setattr(rp, "resolve_provider", lambda *a, **k: "anthropic")
-    monkeypatch.setattr(rp, "load_pool", lambda provider: _Pool())
+    monkeypatch.setattr(rp, "load_pool", lambda provider: None)
+    monkeypatch.setenv("AZURE_ANTHROPIC_KEY", "azure-key")
     monkeypatch.setattr(
         rp,
         "_get_model_config",
@@ -314,6 +305,7 @@ def test_resolve_runtime_provider_anthropic_keeps_azure_base_url(monkeypatch):
 
     resolved = rp.resolve_runtime_provider(requested="anthropic")
     assert resolved["base_url"] == "https://myhost.azure.com/anthropic"
+    assert resolved["api_key"] == "azure-key"
 
 
 
@@ -409,6 +401,8 @@ def test_resolve_runtime_provider_codex(monkeypatch):
 
 
 def test_resolve_runtime_provider_qwen_oauth(monkeypatch):
+    # Hermetic: the qwen pool seeds from ~/.qwen/oauth_creds.json under the real HOME (tests keep it).
+    monkeypatch.setattr(rp, "load_pool", lambda provider: None)
     monkeypatch.setattr(rp, "resolve_provider", lambda *a, **k: "qwen-oauth")
     monkeypatch.setattr(
         rp,
@@ -649,6 +643,8 @@ def test_qwen_oauth_auto_fallthrough_on_auth_failure(monkeypatch):
     """When requested_provider is 'auto' and Qwen creds fail, fall through."""
     from hermes_cli.auth import AuthError
 
+    # Hermetic: the qwen pool seeds from ~/.qwen/oauth_creds.json under the real HOME (tests keep it).
+    monkeypatch.setattr(rp, "load_pool", lambda provider: None)
     monkeypatch.setattr(rp, "resolve_provider", lambda *a, **k: "qwen-oauth")
     monkeypatch.setattr(
         rp,

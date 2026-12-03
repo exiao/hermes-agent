@@ -451,7 +451,11 @@ class SSHEnvironment(BaseEnvironment):
             # existing dirs (e.g. /home/<user>); a umask-002 0775 home breaks sshd StrictModes.
             ssh_cmd = self._build_ssh_command() + [
                 f"tar xf - --no-overwrite-dir -C {shlex.quote(base)}"]
-            tar_env = {**os.environ, "COPYFILE_DISABLE": "1"}
+            # Fork: COPYFILE_DISABLE stops macOS tar from seeding AppleDouble ``._*`` stubs remotely.
+            # The local tar is the user's own binary, so it keeps the unscrubbed env (legacy behavior).
+            from terminal_backends.local import build_subprocess_env
+            tar_env = build_subprocess_env(scrub_secrets=False, inherit_profile_home=False,
+                                           extra={"COPYFILE_DISABLE": "1"})
             tar_proc = subprocess.Popen(
                 ["tar", "-chf", "-", "-C", staging, "."],
                 env=tar_env, stdin=subprocess.DEVNULL,

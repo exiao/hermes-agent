@@ -743,7 +743,11 @@ def test_delegate_child_masks_kanban_ownership_from_terminal_env(monkeypatch):
         assert not (set(_make_run_env({})) & ownership.keys())
         assert not (set(_sanitize_subprocess_env(dict(ownership))) & ownership.keys())
 
-    assert set(_make_run_env({})) >= ownership.keys()
+    # Upstream (b578261584) keeps worker identity out of EVERY descendant process, not only a
+    # delegated child's: the terminal child of the worker itself is fenced too, never handed the token.
+    env = _make_run_env({})
+    assert not (set(env) & ownership.keys())
+    assert env.get("HERMES_DELEGATED_CHILD_CONTEXT")
 
 
 def test_delegate_child_masks_kanban_ownership_from_subprocess_env(monkeypatch):
@@ -762,8 +766,9 @@ def test_delegate_child_masks_kanban_ownership_from_subprocess_env(monkeypatch):
     for key, value in ownership.items():
         monkeypatch.setenv(key, value)
 
-    # Outside a delegated child: tokens pass through (a real worker needs them).
-    assert set(hermes_subprocess_env()) >= ownership.keys()
+    # Outside a delegated child the worker's own descendants are fenced as well (upstream
+    # b578261584): the lifecycle token never crosses a process spawn; the worker keeps it in-process.
+    assert not (set(hermes_subprocess_env()) & ownership.keys())
 
     # Inside a delegated child: the mask strips every ownership token, even
     # when the caller inherits provider credentials.
@@ -773,7 +778,8 @@ def test_delegate_child_masks_kanban_ownership_from_subprocess_env(monkeypatch):
             set(hermes_subprocess_env(inherit_credentials=True)) & ownership.keys()
         )
 
-    assert set(hermes_subprocess_env()) >= ownership.keys()
+    assert not (set(hermes_subprocess_env(inherit_credentials=True)) & ownership.keys())
+    assert hermes_subprocess_env().get("HERMES_DELEGATED_CHILD_CONTEXT")
 def _make_directory_link(link: Path, target: Path) -> None:
     """Create a directory link without requiring symlink privileges.
 

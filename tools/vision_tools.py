@@ -1160,6 +1160,7 @@ async def _extract_stream_to_file(video_url: str, destination: Path) -> Path:
         "--no-playlist",
         "--get-url",
         video_url,
+        stdin=asyncio.subprocess.DEVNULL,
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.PIPE,
     )
@@ -1199,6 +1200,7 @@ async def _extract_stream_to_file(video_url: str, destination: Path) -> Path:
         "--max-filesize", str(raw_cap),
         "-o", out_template,
         video_url,
+        stdin=asyncio.subprocess.DEVNULL,
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.PIPE,
     )

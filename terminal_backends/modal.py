@@ -508,9 +508,11 @@ class ModalEnvironment(BaseEnvironment):
         self._exec(quoted_rm_command(remote_paths), timeout=15)
 
     def _remove_late_credential_files(self) -> None:
-        if self._late_credential_remote_paths:
+        # An environment rebuilt without __init__ (teardown helpers) mounted no late credential.
+        late = getattr(self, "_late_credential_remote_paths", None)
+        if late:
             self._exec(
-                quoted_rm_command(sorted(self._late_credential_remote_paths)),
+                quoted_rm_command(sorted(late)),
                 timeout=30, fail_label="late credential removal")
 
     def _before_execute(self) -> None:

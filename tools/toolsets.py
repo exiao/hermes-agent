@@ -691,7 +691,10 @@ CONFIGURABLE_TOOLSETS = [
 # OFF by default for new installs (still in _HERMES_CORE_TOOLS; the checklist won't pre-select them). x_search
 # auto-enables when xAI creds exist; its check_fn still gates the schema. ``spotify`` and ``a2a`` are plugin
 # toolsets (catalog / bundled plugin) that stay opt-in once installed.
-_DEFAULT_OFF_TOOLSETS = {"spotify", "discord", "discord_admin", "video", "video_gen", "x_search", "a2a", "kanban"}
+# Fork (enable-video-toolset-default): ``video`` is ON by default — ``video_analyze`` ships in
+# _HERMES_CORE_TOOLS, and stripping its toolset here made composites that expand core (hermes-api-server)
+# ask for a tool the surface had removed.
+_DEFAULT_OFF_TOOLSETS = {"spotify", "discord", "discord_admin", "video_gen", "x_search", "a2a", "kanban"}
 
 
 def _xai_credentials_present() -> bool:

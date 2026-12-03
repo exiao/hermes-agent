@@ -14,7 +14,12 @@ from agent.relay_runtime import (
 )
 from hermes_cli.platforms import PLATFORMS
 from tools.connectors.gateway.names import CONNECTOR_NAME_PREFIX
-from tools.toolsets import BUILTIN_TOOL_NAMES, BUILTIN_TOOLSET_NAMES
+from tools.toolsets import BUILTIN_TOOL_NAMES as _SHIPPED_TOOL_NAMES, BUILTIN_TOOLSET_NAMES
+
+# Fork-only core tools are not in the published v4 schema's enums (the shared contract is upstream's);
+# they record as ``plugin`` like any other non-contract tool instead of emitting an off-contract value.
+_FORK_ONLY_TOOL_NAMES = frozenset({"send_file"})
+BUILTIN_TOOL_NAMES = _SHIPPED_TOOL_NAMES - _FORK_ONLY_TOOL_NAMES
 
 from .shared_metrics_prepared_compaction import (
     PREPARED_COMPACTION_DIMENSIONS, PREPARED_COMPACTION_MARK, PREPARED_COMPACTION_METRIC,

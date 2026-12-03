@@ -282,7 +282,10 @@ class TestCreateSkill:
         assert "A test skill for unit testing." in (tmp_path / "my-skill" / "SKILL.md").read_text()
         assert body["success"] is True
         fm, _ = parse_frontmatter(LONG_DESC_CONTENT)
-        assert extract_skill_description(fm) in body["system_prompt_preview"]
+        # Fork: extract_skill_description returns the full text unless given a limit; the
+        # preview shows what the index will render, i.e. the clip at the index width.
+        from agent.skill_utils import get_skill_desc_limit
+        assert extract_skill_description(fm, limit=get_skill_desc_limit()) in body["system_prompt_preview"]
 
     def test_explicit_skill_md_paths_cannot_write_a_long_desc(self, tmp_path):
         """patch(file_path='SKILL.md') and write_file('SKILL.md') reach the same root file as a plain

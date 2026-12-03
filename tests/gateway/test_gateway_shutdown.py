@@ -407,22 +407,33 @@ def test_pid_exists_zombie_via_proc_fallback_returns_false(monkeypatch):
         return real_import(name, *a, **k)
 
     monkeypatch.setattr(builtins, "__import__", _no_psutil)
-    monkeypatch.setattr(status, "_IS_WINDOWS", False)
+    monkeypatch.setattr(status.os, "name", "posix")
+
+    # The stdlib fallback moved to hermes_cli._subprocess_compat.pid_exists_stdlib, which reads
+    # /proc/<pid>/stat field 3 through ``open`` (``ps`` without /proc).
+    import io
+    from hermes_cli import _subprocess_compat as compat
 
     fake_stat = "4242 (defunct) Z 1 0 0 0 -1 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0"
-    fake_path = MagicMock()
-    fake_path.read_text.return_value = fake_stat
-    monkeypatch.setattr(status, "Path", lambda *_a, **_k: fake_path)
+    real_open = builtins.open
+
+    def _fake_open(path, *a, **k):
+        if str(path) == "/proc/4242/stat":
+            return io.StringIO(fake_stat)
+        return real_open(path, *a, **k)
+
+    monkeypatch.setattr(builtins, "open", _fake_open)
+    monkeypatch.setattr(compat, "IS_WINDOWS", False)
 
     kill = MagicMock()
-    monkeypatch.setattr(status.os, "kill", kill)
+    monkeypatch.setattr(compat.os, "kill", kill)
 
     assert status._pid_exists(4242) is False
     kill.assert_not_called()
 
 
 @pytest.mark.asyncio
-async def test_shutdown_notice_routes_through_profile_adapter():
+async def test_shutdown_notice_routes_through_profile_adapter(tmp_path):
     """A secondary-profile session's shutdown/restart notice must go out
     through THAT profile's adapter (its own account), not the default one.
 
@@ -433,7 +444,12 @@ async def test_shutdown_notice_routes_through_profile_adapter():
 
     runner, default_adapter = make_restart_runner()
     profile_adapter = RestartTestAdapter()
+    # Per-profile adapter maps exist only on a multiplexed gateway; a standalone gateway owns one
+    # adapter per platform by construction (GatewayAuthzMixin._intake_adapter_for).
+    runner.config.multiplex_profiles = True
     runner._profile_adapters = {"equity-analyst": {Platform.TELEGRAM: profile_adapter}}
+    # A served profile: under multiplexing an unserved profile's chat is skipped (fail closed).
+    runner._resolve_profile_home_for_source = lambda _source: tmp_path
 
     source = make_restart_source(thread_id="42")
     source.profile = "equity-analyst"
@@ -447,7 +463,7 @@ async def test_shutdown_notice_routes_through_profile_adapter():
     assert len(profile_adapter.sent_calls) == 1
     assert default_adapter.sent_calls == []
     _chat_id, message, _metadata = profile_adapter.sent_calls[0]
-    assert "Gateway" in message
+    assert "shutting down" in message  # upstream notice text: "Hermes is shutting down ..."
 
 
 @pytest.mark.asyncio
@@ -466,11 +482,11 @@ async def test_shutdown_notice_unstamped_source_uses_default_adapter():
 
     assert len(default_adapter.sent_calls) == 1
     _chat_id, message, _metadata = default_adapter.sent_calls[0]
-    assert "Gateway" in message
+    assert "shutting down" in message  # upstream notice text: "Hermes is shutting down ..."
 
 
 @pytest.mark.asyncio
-async def test_shutdown_notice_dedup_keeps_distinct_profiles_separate():
+async def test_shutdown_notice_dedup_keeps_distinct_profiles_separate(tmp_path):
     """P2 (#79 review): two sessions on the same platform/chat/thread but
     different profiles route to different accounts, so both must receive the
     notice — the dedup key includes the profile and must not collapse them."""
@@ -478,7 +494,9 @@ async def test_shutdown_notice_dedup_keeps_distinct_profiles_separate():
 
     runner, default_adapter = make_restart_runner()
     profile_adapter = RestartTestAdapter()
+    runner.config.multiplex_profiles = True  # per-profile adapter maps imply a multiplexed gateway
     runner._profile_adapters = {"equity-analyst": {Platform.TELEGRAM: profile_adapter}}
+    runner._resolve_profile_home_for_source = lambda _source: tmp_path  # both profiles served
 
     # Same chat_id + thread_id, different profile → distinct delivery targets.
     default_source = make_restart_source(chat_id="777", thread_id="42")

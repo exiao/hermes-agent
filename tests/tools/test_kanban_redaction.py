@@ -26,7 +26,10 @@ def worker_env(monkeypatch, tmp_path):
     monkeypatch.delenv("HERMES_SESSION_ID", raising=False)
     from pathlib import Path as _Path
     monkeypatch.setattr(_Path, "home", lambda: tmp_path)
-
+    # Fork: kanban_create validates the assignee against list_profiles_on_disk() (66cbfa704b), so
+    # the assignee these tests create cards for must be a real profile lane (as test_kanban_tools.py).
+    (home / "profiles" / "test-worker").mkdir(parents=True)
+    (home / "profiles" / "test-worker" / "config.yaml").write_text("model: {}\n")
     from hermes_cli import kanban_db as kb
     from hermes_cli import kanban_db_connect as kbc
     kb._INITIALIZED_PATHS.clear()

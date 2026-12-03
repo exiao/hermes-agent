@@ -87,7 +87,7 @@ def test_decompose_applies_default_runtime_cap_to_children(kanban_home, monkeypa
     monkeypatch.setattr(kb, "_default_max_runtime_seconds", lambda: 5400)
     with kbc.connect() as conn:
         tid = _create_triage(conn, title="fan out work")
-        child_ids = kb.decompose_triage_task(
+        child_ids = decompose_triage_task(
             conn,
             tid,
             root_assignee="orchestrator",
@@ -105,7 +105,7 @@ def test_decompose_applies_default_runtime_cap_to_children(kanban_home, monkeypa
 
 def test_decompose_returns_none_when_task_missing(kanban_home):
     with kbc.connect() as conn:
-        result = kb.decompose_triage_task(
+        result = decompose_triage_task(
             conn,
             "nonexistent",
             root_assignee="orch",
@@ -118,7 +118,7 @@ def test_decompose_returns_none_when_task_missing(kanban_home):
 def test_decompose_returns_none_when_task_not_in_triage(kanban_home):
     with kbc.connect() as conn:
         tid = kb.create_task(conn, title="already a real task")  # not triage
-        result = kb.decompose_triage_task(
+        result = decompose_triage_task(
             conn,
             tid,
             root_assignee="orch",
@@ -131,7 +131,7 @@ def test_decompose_returns_none_when_task_not_in_triage(kanban_home):
 def test_decompose_empty_children_returns_none(kanban_home):
     with kbc.connect() as conn:
         tid = _create_triage(conn)
-        result = kb.decompose_triage_task(
+        result = decompose_triage_task(
             conn,
             tid,
             root_assignee="orch",
@@ -145,7 +145,7 @@ def test_decompose_rejects_self_parent(kanban_home):
     with kbc.connect() as conn:
         tid = _create_triage(conn)
         with pytest.raises(ValueError, match="cannot list itself"):
-            kb.decompose_triage_task(
+            decompose_triage_task(
                 conn,
                 tid,
                 root_assignee="orch",
@@ -158,7 +158,7 @@ def test_decompose_rejects_out_of_range_parent(kanban_home):
     with kbc.connect() as conn:
         tid = _create_triage(conn)
         with pytest.raises(ValueError, match="not a valid index"):
-            kb.decompose_triage_task(
+            decompose_triage_task(
                 conn,
                 tid,
                 root_assignee="orch",
@@ -171,7 +171,7 @@ def test_decompose_rejects_cyclic_parents(kanban_home):
     with kbc.connect() as conn:
         tid = _create_triage(conn)
         with pytest.raises(ValueError, match="cyclic dependency"):
-            kb.decompose_triage_task(
+            decompose_triage_task(
                 conn,
                 tid,
                 root_assignee="orch",
@@ -212,7 +212,7 @@ def test_decompose_children_stay_scratch_when_root_scratch(kanban_home):
             conn, title="scratch root", assignee="worker",
             workspace_kind="scratch", triage=True,
         )
-        child_ids = kb.decompose_triage_task(
+        child_ids = decompose_triage_task(
             conn, tid, root_assignee="orchestrator",
             children=[{"title": "s1"}], author="decomposer",
         )
@@ -230,7 +230,7 @@ def test_decompose_per_child_workspace_override(kanban_home):
             conn, title="root", assignee="worker",
             workspace_kind="dir", workspace_path=proj, triage=True,
         )
-        child_ids = kb.decompose_triage_task(
+        child_ids = decompose_triage_task(
             conn, tid, root_assignee="orchestrator",
             children=[
                 {"title": "override", "workspace_kind": "dir",
@@ -256,7 +256,7 @@ def test_decompose_strips_scheme_prefix_from_child_override(kanban_home, tmp_pat
     _init_git_repo(repo)
     with kbc.connect() as conn:
         tid = kb.create_task(conn, title="root", assignee="worker", triage=True)
-        child_ids = kb.decompose_triage_task(
+        child_ids = decompose_triage_task(
             conn, tid, root_assignee="orchestrator",
             children=[
                 {"title": "wt-prefix", "workspace_path": f"worktree:{repo}"},
@@ -291,7 +291,7 @@ def test_decompose_strips_prefix_from_inherited_legacy_root(kanban_home, tmp_pat
                 "workspace_path = ? WHERE id = ?",
                 (f"worktree:{repo}", tid),
             )
-        child_ids = kb.decompose_triage_task(
+        child_ids = decompose_triage_task(
             conn, tid, root_assignee="orchestrator",
             children=[{"title": "inherit"}],
             author="decomposer",
@@ -312,7 +312,7 @@ def test_decompose_rejects_unresolvable_worktree_child_path(kanban_home, tmp_pat
         tid = kb.create_task(conn, title="root", assignee="worker", triage=True)
         before = conn.execute("SELECT COUNT(*) FROM tasks").fetchone()[0]
         with pytest.raises(ValueError, match="not inside a git repo"):
-            kb.decompose_triage_task(
+            decompose_triage_task(
                 conn,
                 tid,
                 root_assignee="orchestrator",
@@ -350,7 +350,7 @@ def test_decompose_child_kind_mismatch_no_path_raises_and_rolls_back(kanban_home
         )
         before = conn.execute("SELECT COUNT(*) FROM tasks").fetchone()[0]
         with pytest.raises(ValueError, match="requires a resolvable workspace_path"):
-            kb.decompose_triage_task(
+            decompose_triage_task(
                 conn, tid, root_assignee="orchestrator",
                 children=[
                     {"title": "ok part"},
@@ -395,7 +395,7 @@ def test_decompose_legacy_worktree_root_null_path_resolves_board_default(kanban_
                 "workspace_path = NULL WHERE id = ?",
                 (tid,),
             )
-        child_ids = kb.decompose_triage_task(
+        child_ids = decompose_triage_task(
             conn, tid, root_assignee="orchestrator",
             children=[{"title": "inherit"}],
             author="decomposer",
@@ -438,7 +438,7 @@ def test_decompose_worktree_child_subdir_default_keeps_null_path(kanban_home, mo
                 "workspace_path = NULL WHERE id = ?",
                 (tid,),
             )
-        child_ids = kb.decompose_triage_task(
+        child_ids = decompose_triage_task(
             conn, tid, root_assignee="orchestrator",
             children=[{"title": "inherit"}],
             author="decomposer",
@@ -477,7 +477,7 @@ def test_decompose_dir_child_subdir_default_persists_path(kanban_home, monkeypat
                 "workspace_path = NULL WHERE id = ?",
                 (tid,),
             )
-        child_ids = kb.decompose_triage_task(
+        child_ids = decompose_triage_task(
             conn, tid, root_assignee="orchestrator",
             children=[{"title": "inherit"}],
             author="decomposer",

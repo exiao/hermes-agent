@@ -94,11 +94,14 @@ def _bind_owner_secret_scope(home: Path):
     secret sources are not hydrated here: both read the profile's config, which this token is used
     to fetch.
     """
-    from agent.secret_scope import is_multiplex_active, set_secret_scope
+    from agent.secret_scope import build_without_config_reads, is_multiplex_active, set_secret_scope
     if not is_multiplex_active():
         return None  # single-profile: get_secret reads the process env, which is this profile's
     from tui_gateway.launch_profile_policy import owner_secret_scope
-    return set_secret_scope(owner_secret_scope(home), profile_home=str(home))
+    # Fork: build_profile_secret_scope resolves secret sources from config.yaml inline; this build runs
+    # inside the profile's first config fetch, so that read must not happen here.
+    scope = build_without_config_reads(lambda: owner_secret_scope(home))
+    return set_secret_scope(scope, profile_home=str(home))
 
 
 def _idp_token() -> str:

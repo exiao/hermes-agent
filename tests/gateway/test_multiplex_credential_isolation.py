@@ -293,7 +293,7 @@ class TestModelSwitchPersistScopedToSourceProfile:
     """
 
     def test_persist_writes_source_profile_not_default(self, tmp_path):
-        import yaml
+        import hermes_yaml as yaml
 
         from gateway.run import _profile_runtime_scope
         from hermes_cli.config import save_config
@@ -345,7 +345,7 @@ class TestModelSwitchPersistScopedToSourceProfile:
         `_profile_runtime_scope`, so `_load_gateway_config` (via get_hermes_home)
         reads the requesting profile.
         """
-        import yaml
+        import hermes_yaml as yaml
 
         from gateway.run import _profile_runtime_scope, _load_gateway_config
 
@@ -398,7 +398,7 @@ class TestModelSwitchPersistScopedToSourceProfile:
         because the default profile's persist-on decision leaked in. Resolving it
         inside ``_profile_runtime_scope`` reads the requesting profile's value.
         """
-        import yaml
+        import hermes_yaml as yaml
 
         from gateway.run import _profile_runtime_scope
         from hermes_cli.model_switch import resolve_persist_behavior

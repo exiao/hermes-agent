@@ -108,6 +108,43 @@ def _shared_with_tools(source_dir: Optional[Path] = None) -> dict[str, tuple[str
     return shared
 
 
+def is_root_inherited_channel_key(name: str) -> bool:
+    """Fork: True for an env key a named profile must NOT inherit from the shared root ``.env``.
+
+    The fork layers the root ``.env`` under every named profile so shared API keys reach each one
+    (``hermes_cli.env_loader.load_hermes_dotenv`` / ``agent.secret_scope.build_profile_secret_scope``).
+    A messaging-channel key is the exception: one bot token serves one gateway, and a profile that
+    inherited the default's token would connect (or be counted as connecting) the same bot twice —
+    the duplicate-credential guard upstream's multiplexer and ``gateway migrate`` enforce. A profile
+    that wants a channel names it in its own ``.env``, or routes through the default's bot.
+    Static and import-light (built-in platforms, platforms that left core, gateway-wide policy):
+    it runs inside every scope build, before plugins are discovered."""
+    if name in _GATEWAY_POLICY_KEYS:
+        return True
+    return name.startswith(_root_channel_prefixes())
+
+
+_ROOT_CHANNEL_PREFIXES: Optional[tuple[str, ...]] = None
+
+
+def _root_channel_prefixes() -> tuple[str, ...]:
+    global _ROOT_CHANNEL_PREFIXES
+    if _ROOT_CHANNEL_PREFIXES is None:
+        prefixes: set[str] = {p for group in _SHARED_WITH_TOOLS.values() for p in group}
+        with contextlib.suppress(Exception):
+            from gateway.config import Platform
+            for member in Platform.__members__.values():
+                if member.value != "local":
+                    prefixes.update(platform_env_prefixes(member.value))
+        with contextlib.suppress(Exception):
+            for feature in _left_core_platforms():
+                prefixes.update(platform_env_prefixes(feature.platform))
+                prefixes.update(feature.channel_env_prefixes or ())
+                prefixes.update(feature.enable_env or ())
+        _ROOT_CHANNEL_PREFIXES = tuple(sorted(prefixes))
+    return _ROOT_CHANNEL_PREFIXES
+
+
 def platform_ids(source_dir: Optional[Path] = None) -> list[str]:
     """Every messaging platform id: built-in ``Platform`` members, platforms that left core, plus the
     plugin adapters registered in ``source_dir``'s scope (ambient scope when ``None``)."""

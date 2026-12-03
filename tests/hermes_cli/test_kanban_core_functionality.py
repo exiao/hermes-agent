@@ -22,6 +22,7 @@ from hermes_cli import kanban_db_connect as kbc
 from hermes_cli import kanban_db_notify as kbn
 from hermes_cli import kanban_db_dispatch as kbd
 from hermes_cli import kanban_db_workspace as kbw
+from hermes_cli import kanban_db_context as kbctx
 from hermes_cli.kanban import run_slash
 
 
@@ -894,11 +895,11 @@ def test_build_worker_context_caps_prior_attempts(kanban_home):
         ctx = kb.build_worker_context(conn, tid)
         # Check: only _CTX_MAX_PRIOR_ATTEMPTS attempt headers present
         attempt_count = ctx.count("### Attempt ")
-        assert attempt_count == kb._CTX_MAX_PRIOR_ATTEMPTS, (
-            f"expected {kb._CTX_MAX_PRIOR_ATTEMPTS} attempts shown, got {attempt_count}"
+        assert attempt_count == kbctx._CTX_MAX_PRIOR_ATTEMPTS, (
+            f"expected {kbctx._CTX_MAX_PRIOR_ATTEMPTS} attempts shown, got {attempt_count}"
         )
         # And the "omitted" marker appears with the right count
-        omitted_count = 25 - kb._CTX_MAX_PRIOR_ATTEMPTS
+        omitted_count = 25 - kbctx._CTX_MAX_PRIOR_ATTEMPTS
         assert f"{omitted_count} earlier attempt" in ctx, (
             f"expected omitted-count marker, got ctx=\n{ctx[:2000]}"
         )
@@ -954,10 +955,10 @@ def test_build_worker_context_caps_comments(kanban_home):
         body_count = sum(
             1 for line in ctx.splitlines() if re.fullmatch(r"comment \d+", line)
         )
-        assert body_count == kb._CTX_MAX_COMMENTS, (
-            f"expected {kb._CTX_MAX_COMMENTS} comments shown, got {body_count}"
+        assert body_count == kbctx._CTX_MAX_COMMENTS, (
+            f"expected {kbctx._CTX_MAX_COMMENTS} comments shown, got {body_count}"
         )
-        omitted = 100 - kb._CTX_MAX_COMMENTS
+        omitted = 100 - kbctx._CTX_MAX_COMMENTS
         assert f"{omitted} earlier comment" in ctx
     finally:
         conn.close()

@@ -1272,9 +1272,14 @@ class TestOutboundAdapterForSource:
     def _runner(self):
         from gateway.config import Platform
 
+        from gateway.config import GatewayConfig
+
         runner = GatewayRunner.__new__(GatewayRunner)
         default_signal = _FakeAdapter(token="default-number")
         profile_signal = _FakeAdapter(token="equity-number")
+        # Per-profile adapter maps exist only on a multiplexed gateway; a standalone one owns a
+        # single adapter per platform by construction (GatewayAuthzMixin._intake_adapter_for).
+        runner.config = GatewayConfig(multiplex_profiles=True)
         runner.adapters = {Platform.SIGNAL: default_signal}
         runner._profile_adapters = {
             "equity-analyst": {Platform.SIGNAL: profile_signal},
@@ -1374,7 +1379,7 @@ class TestOutboundAdapterForSource:
         from gateway.config import Platform
 
         runner, default_signal, _ = self._runner()
-        runner._owner_profile_name = "default"
+        runner._primary_profile_name = "default"
         # 'ghost' is not in _profile_adapters and is not the owner profile.
         src = self._Src(Platform.SIGNAL, profile="ghost")
         assert runner._adapter_for_source(src) is None
@@ -1390,7 +1395,7 @@ class TestOutboundAdapterForSource:
         from gateway.config import Platform
 
         runner, default_signal, _ = self._runner()
-        runner._owner_profile_name = "default"
+        runner._primary_profile_name = "default"
         # Simulate the in-turn scope: a live active-profile call returns the stamp.
         runner._active_profile_name = lambda: "ghost"
         src = self._Src(Platform.SIGNAL, profile="ghost")
@@ -1405,7 +1410,7 @@ class TestOutboundAdapterForSource:
         from gateway.config import Platform
 
         runner, default_signal, _ = self._runner()
-        runner._owner_profile_name = "reviewer"
+        runner._primary_profile_name = "reviewer"
         src = self._Src(Platform.SIGNAL, profile="reviewer")
         assert runner._adapter_for_source(src) is default_signal
 
@@ -1419,7 +1424,7 @@ class TestOutboundAdapterForSource:
         default_webhook = _FakeAdapter(token="default-webhook")
         runner.adapters = {Platform.WEBHOOK: default_webhook}
         runner._profile_adapters = {}
-        runner._owner_profile_name = "default"
+        runner._primary_profile_name = "default"
         src = self._Src(Platform.WEBHOOK, profile="ghost")
         assert runner._adapter_for_source(src) is default_webhook
 
