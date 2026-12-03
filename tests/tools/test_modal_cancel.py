@@ -16,7 +16,7 @@ import pytest
 
 from terminal_backends.environment import BaseEnvironment
 
-modal_env = pytest.importorskip("tools.environments.modal")
+modal_env = pytest.importorskip("terminal_backends.modal")
 
 
 def test_cancellable_command_preserves_the_original_command(tmp_path):

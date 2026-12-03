@@ -1176,7 +1176,7 @@ class TestChildCredentialPoolResolution(unittest.TestCase):
         self.assertTrue("open-ai" in key and "claude" not in key)
 
 
-    @patch("tools.delegate_tool._load_config", return_value={})
+    @patch("agent.subagents.config._load_config", return_value={})
     def test_kanban_worker_delegate_child_cannot_receive_lifecycle_tools(self, mock_cfg):
         """A review child cannot terminal-complete its Kanban parent task."""
         parent = _make_mock_parent()
@@ -1203,7 +1203,7 @@ class TestChildCredentialPoolResolution(unittest.TestCase):
         # (delegation, clarify, memory, ...), so assert membership, not equality.
         assert "kanban" in kwargs["disabled_toolsets"]
 
-    @patch("tools.delegate_tool._load_config", return_value={})
+    @patch("agent.subagents.config._load_config", return_value={})
     def test_build_child_agent_normalizes_alias_toolset_names(self, mock_cfg):
         # Regression: a wrong name like "ShellExec" must resolve to "terminal"
         # instead of being silently dropped (which left the child shell-less).
@@ -1229,7 +1229,7 @@ class TestChildCredentialPoolResolution(unittest.TestCase):
             ["file", "terminal"],
         )
 
-    @patch("tools.delegate_tool._load_config", return_value={})
+    @patch("agent.subagents.config._load_config", return_value={})
     def test_build_child_agent_accepts_dynamic_registry_toolsets(self, mock_cfg):
         from tools.registry import ToolRegistry
 
@@ -1264,7 +1264,7 @@ class TestChildCredentialPoolResolution(unittest.TestCase):
             ["mcp-MiniMax"],
         )
 
-    @patch("tools.delegate_tool._load_config", return_value={})
+    @patch("agent.subagents.config._load_config", return_value={})
     def test_build_child_agent_intersects_mcp_alias_with_parent_alias(self, mock_cfg):
         from tools.registry import ToolRegistry
 
@@ -1296,7 +1296,7 @@ class TestChildCredentialPoolResolution(unittest.TestCase):
 
         self.assertEqual(MockAgent.call_args[1]["enabled_toolsets"], ["mcp-github"])
 
-    @patch("tools.delegate_tool._load_config", return_value={})
+    @patch("agent.subagents.config._load_config", return_value={})
     def test_build_child_agent_maps_web_search_to_search_when_parent_search_only(self, mock_cfg):
         parent = _make_mock_parent()
         parent.enabled_toolsets = ["search"]
@@ -1317,7 +1317,7 @@ class TestChildCredentialPoolResolution(unittest.TestCase):
 
         self.assertEqual(MockAgent.call_args[1]["enabled_toolsets"], ["search"])
 
-    @patch("tools.delegate_tool._load_config", return_value={})
+    @patch("agent.subagents.config._load_config", return_value={})
     def test_build_child_agent_prefers_exact_registry_toolset_over_typo_alias(self, mock_cfg):
         from tools.registry import ToolRegistry
 
@@ -1348,7 +1348,7 @@ class TestChildCredentialPoolResolution(unittest.TestCase):
 
         self.assertEqual(MockAgent.call_args[1]["enabled_toolsets"], ["code"])
 
-    @patch("tools.delegate_tool._load_config", return_value={})
+    @patch("agent.subagents.config._load_config", return_value={})
     def test_build_child_agent_keeps_builtin_toolset_when_mcp_alias_shadows_it(self, mock_cfg):
         from tools.registry import ToolRegistry
 
@@ -1380,7 +1380,7 @@ class TestChildCredentialPoolResolution(unittest.TestCase):
 
         self.assertEqual(MockAgent.call_args[1]["enabled_toolsets"], ["web"])
 
-    @patch("tools.delegate_tool._load_config", return_value={})
+    @patch("agent.subagents.config._load_config", return_value={})
     def test_build_child_agent_preserves_all_toolset_request(self, mock_cfg):
         parent = _make_mock_parent()
         parent.enabled_toolsets = ["all"]
@@ -1401,7 +1401,7 @@ class TestChildCredentialPoolResolution(unittest.TestCase):
 
         self.assertEqual(MockAgent.call_args[1]["enabled_toolsets"], ["all"])
 
-    @patch("tools.delegate_tool._load_config", return_value={})
+    @patch("agent.subagents.config._load_config", return_value={})
     def test_build_child_agent_preserves_explicit_unresolvable_toolsets_as_empty(self, mock_cfg):
         parent = _make_mock_parent()
         parent.enabled_toolsets = ["terminal", "file", "web"]

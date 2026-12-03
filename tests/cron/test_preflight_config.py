@@ -390,7 +390,7 @@ class TestDeliveryPlatform:
                  patch("hermes_cli.env_loader.load_hermes_dotenv"), \
                  patch("hermes_cli.env_loader.reset_secret_source_cache"), \
                  patch("hermes_state.SessionDB", return_value=MagicMock()), \
-                 patch("tools.mcp_tool.discover_mcp_tools", return_value=[]), \
+                 patch("tools.mcp.discovery.discover_mcp_tools", return_value=[]), \
                  patch("hermes_cli.runtime_provider.resolve_runtime_provider",
                        return_value=dict(_RUNTIME)), \
                  patch.object(sched, "_deliver_result", side_effect=fake_deliver), \

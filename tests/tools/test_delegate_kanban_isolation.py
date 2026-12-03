@@ -367,7 +367,7 @@ def test_child_marker_does_not_persist_into_shared_bash_snapshot(monkeypatch, tm
     monkeypatch.delenv("HERMES_DELEGATED_CHILD_CONTEXT", raising=False)
 
     from agent.delegation_context import delegated_child_context
-    from tools.environments.local import LocalEnvironment
+    from terminal_backends.local import LocalEnvironment
 
     env = LocalEnvironment(cwd=str(tmp_path), timeout=60)
     try:

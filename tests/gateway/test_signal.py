@@ -224,7 +224,7 @@ class TestSignalHelpers:
         assert "+155****9999" not in result  # phone number must NOT leak
 
     def test_render_mentions_bot_self(self):
-        from gateway.platforms.signal import _render_mentions
+        from plugins.platforms.signal.adapter import _render_mentions
         text = "Hey \uFFFC!"
         mentions = [{"start": 4, "length": 1, "number": "+155****0000"}]
         result = _render_mentions(text, mentions, bot_account="+155****0000")
@@ -263,7 +263,7 @@ class TestSignalSSEUrlEncoding:
     async def test_force_reconnect_closes_consumed_stream_and_retries(self, monkeypatch):
         """Closing an active consumed response must release the listener context."""
         adapter = _make_signal_adapter(monkeypatch)
-        monkeypatch.setattr("gateway.platforms.signal.SSE_RETRY_DELAY_INITIAL", 0)
+        monkeypatch.setattr("plugins.platforms.signal.adapter.SSE_RETRY_DELAY_INITIAL", 0)
 
         class BlockingSSEStream(httpx.AsyncByteStream):
             def __init__(self):
@@ -842,7 +842,7 @@ class TestSignalSendReturnsMessageId:
     @pytest.mark.asyncio
     async def test_send_chunks_long_markdown_with_independent_formatting(self, monkeypatch):
         """Long markdown is sent in ordered, separately formatted Signal messages."""
-        from gateway.platforms.signal import MAX_MESSAGE_LENGTH
+        from plugins.platforms.signal.adapter import MAX_MESSAGE_LENGTH
 
         adapter = _make_signal_adapter(monkeypatch)
         adapter._stop_typing_indicator = AsyncMock()
@@ -883,7 +883,7 @@ class TestSignalSendReturnsMessageId:
     )
     async def test_send_preserves_inline_style_across_chunk_boundary(self, monkeypatch, marker, style):
         """An inline style span remains native-formatted when it needs two sends."""
-        from gateway.platforms.signal import MAX_MESSAGE_LENGTH
+        from plugins.platforms.signal.adapter import MAX_MESSAGE_LENGTH
 
         adapter = _make_signal_adapter(monkeypatch)
         adapter._stop_typing_indicator = AsyncMock()
@@ -916,7 +916,7 @@ class TestSignalSendReturnsMessageId:
         self, monkeypatch, marker, style
     ):
         """A two-character closing delimiter can itself straddle the raw split."""
-        from gateway.platforms.signal import MAX_MESSAGE_LENGTH
+        from plugins.platforms.signal.adapter import MAX_MESSAGE_LENGTH
 
         adapter = _make_signal_adapter(monkeypatch)
         adapter._stop_typing_indicator = AsyncMock()
@@ -940,7 +940,7 @@ class TestSignalSendReturnsMessageId:
 
     @pytest.mark.asyncio
     async def test_send_does_not_carry_italic_after_closing_marker_before_space(self, monkeypatch):
-        from gateway.platforms.signal import MAX_MESSAGE_LENGTH
+        from plugins.platforms.signal.adapter import MAX_MESSAGE_LENGTH
 
         adapter = _make_signal_adapter(monkeypatch)
         adapter._stop_typing_indicator = AsyncMock()
@@ -965,7 +965,7 @@ class TestSignalSendReturnsMessageId:
 
     @pytest.mark.asyncio
     async def test_send_ignores_markers_inside_code_spans(self, monkeypatch):
-        from gateway.platforms.signal import MAX_MESSAGE_LENGTH
+        from plugins.platforms.signal.adapter import MAX_MESSAGE_LENGTH
 
         for content in (
             "```\n" + ("x" * 100) + "**" + ("x" * MAX_MESSAGE_LENGTH) + "\n```",
@@ -987,7 +987,7 @@ class TestSignalSendReturnsMessageId:
 
     @pytest.mark.asyncio
     async def test_send_marks_partial_delivery_on_later_chunk_failure(self, monkeypatch):
-        from gateway.platforms.signal import MAX_MESSAGE_LENGTH
+        from plugins.platforms.signal.adapter import MAX_MESSAGE_LENGTH
 
         adapter = _make_signal_adapter(monkeypatch)
         adapter._stop_typing_indicator = AsyncMock()
@@ -1613,13 +1613,13 @@ class TestSignalSendTimeout:
     """Deadline policy for Signal send RPCs."""
 
     def test_zero_attachments_uses_default(self):
-        from gateway.platforms.signal import _signal_send_timeout
+        from plugins.platforms.signal.adapter import _signal_send_timeout
         # Text-only sends never leave the local daemon, so a hang is a real
         # failure and stays bounded.
         assert _signal_send_timeout(0) == 30.0
 
     def test_attachment_sends_leave_the_upload_leg_open(self):
-        from gateway.platforms.signal import _signal_send_timeout
+        from plugins.platforms.signal.adapter import _signal_send_timeout
         # signal-cli receives paths and uploads to Signal's servers itself,
         # so the client is waiting on a remote uplink of unknown speed. Any
         # read deadline here is a hidden minimum-bandwidth assumption.
@@ -1627,7 +1627,7 @@ class TestSignalSendTimeout:
             assert _signal_send_timeout(count).read is None
 
     def test_attachment_sends_still_bound_connect(self):
-        from gateway.platforms.signal import _signal_send_timeout
+        from plugins.platforms.signal.adapter import _signal_send_timeout
         # An unreachable or dead daemon must still fail fast rather than
         # hanging the send forever.
         assert _signal_send_timeout(1).connect == 60.0
@@ -2124,7 +2124,7 @@ class TestQuotedMediaConversationIdentity:
     """A quote must resolve across Signal's number<->UUID identifier swap."""
 
     def _adapter(self):
-        from gateway.platforms.signal import SignalAdapter
+        from plugins.platforms.signal.adapter import SignalAdapter
         a = object.__new__(SignalAdapter)
         from collections import OrderedDict
         a._sent_attachment_paths = OrderedDict()
@@ -2171,7 +2171,7 @@ class TestUuidOnlyEnvelopePreservesNumberAlias:
     """A UUID-only envelope must not erase a learned number<->UUID alias."""
 
     def _adapter(self):
-        from gateway.platforms.signal import SignalAdapter
+        from plugins.platforms.signal.adapter import SignalAdapter
         from collections import OrderedDict
         a = object.__new__(SignalAdapter)
         a._sent_attachment_paths = OrderedDict()
@@ -2235,10 +2235,10 @@ class TestSignalSSEReconnectEscalation:
             restarts.append(True)
         monkeypatch.setattr(adapter, "_restart_sse_listener", fake_restart)
         monkeypatch.setattr(
-            "gateway.platforms.signal.HEALTH_CHECK_INTERVAL", 0.01
+            "plugins.platforms.signal.adapter.HEALTH_CHECK_INTERVAL", 0.01
         )
         monkeypatch.setattr(
-            "gateway.platforms.signal.HEALTH_CHECK_STALE_THRESHOLD", 0.0
+            "plugins.platforms.signal.adapter.HEALTH_CHECK_STALE_THRESHOLD", 0.0
         )
         # Stream never reconnects, so the generation never advances.
         adapter._last_sse_activity = 0.0
@@ -2266,7 +2266,7 @@ class TestSignalSSEReconnectEscalation:
     async def test_listener_reconnect_clears_pending_request(self, monkeypatch):
         """Re-establishing the stream must reset the escalation state."""
         adapter = _make_signal_adapter(monkeypatch)
-        monkeypatch.setattr("gateway.platforms.signal.SSE_RETRY_DELAY_INITIAL", 0)
+        monkeypatch.setattr("plugins.platforms.signal.adapter.SSE_RETRY_DELAY_INITIAL", 0)
 
         class OneShotStream(httpx.AsyncByteStream):
             def __init__(self):
@@ -2392,7 +2392,7 @@ class TestSignalSSEReconnectEscalation:
     async def test_gap_after_reconnect_is_logged(self, monkeypatch, caplog):
         """signal-cli does not replay: a delivery gap must not pass silently."""
         adapter = _make_signal_adapter(monkeypatch)
-        monkeypatch.setattr("gateway.platforms.signal.SSE_RETRY_DELAY_INITIAL", 0)
+        monkeypatch.setattr("plugins.platforms.signal.adapter.SSE_RETRY_DELAY_INITIAL", 0)
 
         class Stream(httpx.AsyncByteStream):
             def __init__(self):
@@ -2426,7 +2426,7 @@ class TestSignalSSEReconnectEscalation:
         # Last event was well beyond the stale threshold: a gap happened.
         adapter._last_sse_activity = time.time() - 600
 
-        with caplog.at_level(logging.WARNING, logger="gateway.platforms.signal"):
+        with caplog.at_level(logging.WARNING, logger="plugins.platforms.signal.adapter"):
             task = asyncio.create_task(adapter._sse_listener())
             try:
                 await asyncio.wait_for(stream.started.wait(), timeout=2)
@@ -2455,9 +2455,9 @@ class TestSignalSSEReconnectEscalation:
         reconnect" cycles while "recreating listener task" never once fired.
         """
         adapter = _make_signal_adapter(monkeypatch)
-        monkeypatch.setattr("gateway.platforms.signal.SSE_RETRY_DELAY_INITIAL", 0)
-        monkeypatch.setattr("gateway.platforms.signal.HEALTH_CHECK_INTERVAL", 0.01)
-        monkeypatch.setattr("gateway.platforms.signal.HEALTH_CHECK_STALE_THRESHOLD", 0.0)
+        monkeypatch.setattr("plugins.platforms.signal.adapter.SSE_RETRY_DELAY_INITIAL", 0)
+        monkeypatch.setattr("plugins.platforms.signal.adapter.HEALTH_CHECK_INTERVAL", 0.01)
+        monkeypatch.setattr("plugins.platforms.signal.adapter.HEALTH_CHECK_STALE_THRESHOLD", 0.0)
 
         # A stream that connects for real and then delivers nothing, until the
         # response is closed under it. No manual generation bookkeeping: the
@@ -2574,9 +2574,9 @@ class TestSignalSSEReconnectEscalation:
     async def test_delivered_events_reset_dead_stream_counter(self, monkeypatch):
         """Traffic proves the stream is alive: routine churn must not escalate."""
         adapter = _make_signal_adapter(monkeypatch)
-        monkeypatch.setattr("gateway.platforms.signal.SSE_RETRY_DELAY_INITIAL", 0)
+        monkeypatch.setattr("plugins.platforms.signal.adapter.SSE_RETRY_DELAY_INITIAL", 0)
 
-        from gateway.platforms.signal import SSE_DEAD_STREAM_ESCALATE_AFTER
+        from plugins.platforms.signal.adapter import SSE_DEAD_STREAM_ESCALATE_AFTER
 
         # Two reconnects' worth of suspicion, right at the escalation edge.
         adapter._reconnects_without_events = SSE_DEAD_STREAM_ESCALATE_AFTER

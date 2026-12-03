@@ -307,7 +307,7 @@ async def test_no_text_reply_translates_local_path_for_active_backend(monkeypatc
         reply_to_media_paths=["/host/.hermes/cache/sheet.png"],
     )
     monkeypatch.setattr(
-        "tools.credential_files.to_agent_visible_cache_path",
+        "terminal_backends.credential_files.to_agent_visible_cache_path",
         lambda path: path.replace("/host/.hermes", "/root/.hermes"),
     )
 

@@ -598,7 +598,7 @@ class TestPersistedState:
         plans = tmp_path / "plans.bin"
         skills.write_bytes(b"s" * 8)
         plans.write_bytes(b"p" * 4)
-        monkeypatch.setattr("tools.environments.file_sync._SYNC_WARNING_BYTES", 10)
+        monkeypatch.setattr("terminal_backends.file_sync._SYNC_WARNING_BYTES", 10)
         mgr = FileSyncManager(
             get_files_fn=lambda: [
                 (str(skills), "/root/.hermes/profiles/profile-a/skills/skills.bin"),
@@ -608,7 +608,7 @@ class TestPersistedState:
             delete_fn=MagicMock(),
         )
 
-        with caplog.at_level("WARNING", logger="tools.environments.file_sync"):
+        with caplog.at_level("WARNING", logger="terminal_backends.file_sync"):
             mgr.sync(force=True)
             mgr.sync(force=True)
 

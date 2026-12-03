@@ -6,7 +6,7 @@ import subprocess
 import sys
 import threading
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import pytest
 
@@ -729,7 +729,7 @@ def test_foreground_minimal_path_preserves_operator_precedence(child_env, monkey
 def test_delegate_child_masks_kanban_ownership_from_terminal_env(monkeypatch):
     """A delegated child cannot reuse its worker parent's lifecycle token."""
     from agent.kanban_ownership import delegated_child_kanban_env
-    from tools.environments.local import _make_run_env, _sanitize_subprocess_env
+    from terminal_backends.local import _make_run_env, _sanitize_subprocess_env
 
     ownership = {
         "HERMES_KANBAN_TASK": "t_owner",
@@ -752,7 +752,7 @@ def test_delegate_child_masks_kanban_ownership_from_subprocess_env(monkeypatch):
     child could close the parent task via the Hermes-tools MCP kanban_complete.
     """
     from agent.kanban_ownership import delegated_child_kanban_env
-    from tools.environments.local import hermes_subprocess_env
+    from terminal_backends.local import hermes_subprocess_env
 
     ownership = {
         "HERMES_KANBAN_TASK": "t_owner",

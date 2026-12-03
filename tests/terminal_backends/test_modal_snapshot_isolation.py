@@ -124,8 +124,7 @@ def _install_modal_test_modules(
         _file_mtime_key=_file_mtime_key,
     )
     # Snapshot tests stub the credential/skills sync sources; fork tests feed
-    # credential_mounts/sync_mounts through them. Registered under the legacy
-    # ``tools.credential_files`` name too, for any late import still using it.
+    # credential_mounts/sync_mounts through them.
     _cred_stub = types.SimpleNamespace(
         get_credential_file_mounts=lambda: credential_mounts or [],
         iter_skills_files=lambda **kw: sync_mounts or [],
@@ -134,7 +133,6 @@ def _install_modal_test_modules(
         _CACHE_DIRS=[("cache/documents", "document_cache")],
     )
     sys.modules["terminal_backends.credential_files"] = _cred_stub
-    sys.modules["tools.credential_files"] = _cred_stub
 
     from_id_calls: list[str] = []
     registry_calls: list[tuple[str, list[str] | None]] = []
@@ -275,7 +273,7 @@ def test_restored_sandbox_purges_sync_owned_subtrees_before_first_sync(tmp_path)
     snapshot_store.parent.mkdir(parents=True, exist_ok=True)
     snapshot_store.write_text(json.dumps({"direct:task-restore": "im-restore123"}))
 
-    modal_module = _load_module("tools.environments.modal", TOOLS_DIR / "environments" / "modal.py")
+    modal_module = _load_module("terminal_backends.modal", REPO_ROOT / "terminal_backends" / "modal.py")
     env = modal_module.ModalEnvironment(image="python:3.11", task_id="task-restore")
 
     try:
@@ -314,7 +312,7 @@ def test_only_credentials_are_mounted(tmp_path, restored):
         snapshot_store.parent.mkdir(parents=True, exist_ok=True)
         snapshot_store.write_text(json.dumps({"direct:task-mounted": "im-restore123"}))
 
-    modal_module = _load_module("tools.environments.modal", TOOLS_DIR / "environments" / "modal.py")
+    modal_module = _load_module("terminal_backends.modal", REPO_ROOT / "terminal_backends" / "modal.py")
     env = modal_module.ModalEnvironment(image="python:3.11", task_id="task-mounted")
 
     try:
@@ -341,7 +339,7 @@ def test_restored_sandbox_does_not_mount_credentials_below_sync_roots(tmp_path):
     snapshot_store.parent.mkdir(parents=True, exist_ok=True)
     snapshot_store.write_text(json.dumps({"direct:task-nested-credential": "im-restore123"}))
 
-    modal_module = _load_module("tools.environments.modal", TOOLS_DIR / "environments" / "modal.py")
+    modal_module = _load_module("terminal_backends.modal", REPO_ROOT / "terminal_backends" / "modal.py")
     env = modal_module.ModalEnvironment(image="python:3.11", task_id="task-nested-credential")
     env._sync_manager.sync_back = lambda: None
     env.cleanup()
@@ -360,7 +358,7 @@ def test_fresh_sandbox_does_not_purge(tmp_path):
     """No snapshot means nothing stale; purging would be wasted work."""
     state = _install_modal_test_modules(tmp_path)
 
-    modal_module = _load_module("tools.environments.modal", TOOLS_DIR / "environments" / "modal.py")
+    modal_module = _load_module("terminal_backends.modal", REPO_ROOT / "terminal_backends" / "modal.py")
     env = modal_module.ModalEnvironment(image="python:3.11", task_id="task-fresh")
 
     try:
@@ -376,7 +374,7 @@ def test_forced_reconciliation_sync_failure_terminates_sandbox(tmp_path, monkeyp
     snapshot_store.parent.mkdir(parents=True, exist_ok=True)
     snapshot_store.write_text(json.dumps({"direct:task-sync-failure": "im-restore123"}))
 
-    modal_module = _load_module("tools.environments.modal", TOOLS_DIR / "environments" / "modal.py")
+    modal_module = _load_module("terminal_backends.modal", REPO_ROOT / "terminal_backends" / "modal.py")
 
     def fail_sync(_manager, **kwargs):
         assert kwargs == {"force": True, "raise_on_error": True}
@@ -397,7 +395,7 @@ def test_failed_restore_falls_back_to_base_image_without_purge(tmp_path):
     snapshot_store.parent.mkdir(parents=True, exist_ok=True)
     snapshot_store.write_text(json.dumps({"direct:task-stale2": "im-stale123"}))
 
-    modal_module = _load_module("tools.environments.modal", TOOLS_DIR / "environments" / "modal.py")
+    modal_module = _load_module("terminal_backends.modal", REPO_ROOT / "terminal_backends" / "modal.py")
     env = modal_module.ModalEnvironment(image="python:3.11", task_id="task-stale2")
 
     try:
@@ -420,7 +418,7 @@ def test_failed_purge_aborts_instead_of_running_on_stale_state(tmp_path):
     snapshot_store.parent.mkdir(parents=True, exist_ok=True)
     snapshot_store.write_text(json.dumps({"direct:task-badpurge": "im-restore123"}))
 
-    modal_module = _load_module("tools.environments.modal", TOOLS_DIR / "environments" / "modal.py")
+    modal_module = _load_module("terminal_backends.modal", REPO_ROOT / "terminal_backends" / "modal.py")
 
     with pytest.raises(RuntimeError, match="purge"):
         modal_module.ModalEnvironment(image="python:3.11", task_id="task-badpurge")
@@ -442,7 +440,7 @@ def test_purge_transport_error_does_not_leak_the_sandbox(tmp_path):
     snapshot_store.parent.mkdir(parents=True, exist_ok=True)
     snapshot_store.write_text(json.dumps({"direct:task-purgeboom": "im-restore123"}))
 
-    modal_module = _load_module("tools.environments.modal", TOOLS_DIR / "environments" / "modal.py")
+    modal_module = _load_module("terminal_backends.modal", REPO_ROOT / "terminal_backends" / "modal.py")
 
     with pytest.raises(RuntimeError):
         modal_module.ModalEnvironment(image="python:3.11", task_id="task-purgeboom")
@@ -458,7 +456,7 @@ def test_legacy_snapshot_store_error_does_not_leak_the_sandbox(tmp_path, monkeyp
     snapshot_store.parent.mkdir(parents=True, exist_ok=True)
     snapshot_store.write_text(json.dumps({"task-legacy-store": "im-restore123"}))
 
-    modal_module = _load_module("tools.environments.modal", TOOLS_DIR / "environments" / "modal.py")
+    modal_module = _load_module("terminal_backends.modal", REPO_ROOT / "terminal_backends" / "modal.py")
 
     def fail_store(*_args):
         raise RuntimeError("snapshot store failed")
@@ -478,7 +476,7 @@ def test_late_synced_credentials_are_removed_before_snapshot(tmp_path):
     late_host_path = tmp_path / "late-token.json"
     late_host_path.write_text("secret")
 
-    modal_module = _load_module("tools.environments.modal", TOOLS_DIR / "environments" / "modal.py")
+    modal_module = _load_module("terminal_backends.modal", REPO_ROOT / "terminal_backends" / "modal.py")
     env = modal_module.ModalEnvironment(image="python:3.11", task_id="task-late-credential")
 
     late_mounts.append({

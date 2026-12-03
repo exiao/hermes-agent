@@ -111,6 +111,7 @@ _TOOL_MODULES: tuple[str, ...] = (
     "tools.read_terminal_tool",
     "tools.read_window_tool",
     "tools.session_search_tool",
+    "tools.send_file_tool",  # fork: Signal/desktop file attachments
     "tools.set_theme_tool",
     "tools.setup_beat_tool",
     "tools.skill_manager_tool",

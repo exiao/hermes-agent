@@ -16,8 +16,8 @@ import os
 import tarfile
 from unittest.mock import MagicMock
 
-import tools.environments.file_sync as fs
-from tools.environments.file_sync import FileSyncManager, _file_mtime_key
+import terminal_backends.file_sync as fs
+from terminal_backends.file_sync import FileSyncManager, _file_mtime_key
 
 
 def _install_counting_stubs(monkeypatch, skills):

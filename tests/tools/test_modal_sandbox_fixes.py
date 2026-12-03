@@ -45,8 +45,8 @@ class TestToolResolution:
         # Pin the RESOLUTION contract independent of deferral policy —
         # #97979 defers process_manage by default (legacy defer: [] override).
         _legacy = ToolSearchConfig.from_raw({"enabled": "on", "defer": []})
-        with _patch("tools.tool_search.load_config", return_value=_legacy), \
-             _patch("tools.tool_search.load_config_readonly", return_value=_legacy):
+        with _patch("tools.deferral.load_config", return_value=_legacy), \
+             _patch("tools.deferral.load_config_readonly", return_value=_legacy):
             tools = get_tool_definitions(
                 enabled_toolsets=["terminal", "file"],
                 quiet_mode=True,

@@ -291,11 +291,11 @@ class TestStoredPromptReuse:
 
         with (
             patch(
-                "tools.bot_mode_probe.stored_prompt_capability_stale",
+                "bots.roster_probe.stored_prompt_capability_stale",
                 return_value=False,
             ) as capability_stale,
             patch(
-                "tools.bot_mode_probe.stored_bot_chat_prompt_needs_upgrade",
+                "bots.roster_probe.stored_bot_chat_prompt_needs_upgrade",
                 return_value=True,
             ) as legacy_upgrade,
         ):

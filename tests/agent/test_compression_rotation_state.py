@@ -1008,9 +1008,9 @@ class TestUserIdPropagatesOnRotation:
         lookups (e.g. list_unlinked_telegram_sessions_for_user, which filters
         source='telegram' AND user_id=?) still find it. Without forwarding
         agent._user_id the child row gets user_id=NULL and disappears."""
-        db = SessionDB(db_path=tmp_path / "state.db")
+        db = storage_handle(tmp_path)
         parent = "PARENT_USERID_ROT"
-        db.create_session(parent, source="telegram", user_id="tg-user-42")
+        seed_session(db, parent, "telegram", user_id="tg-user-42")
         agent = _build_agent_with_db(db, parent, platform="telegram")
         agent._user_id = "tg-user-42"
 
@@ -1018,7 +1018,7 @@ class TestUserIdPropagatesOnRotation:
         child = agent.session_id
         assert child != parent  # rotation happened
 
-        child_row = db.get_session(child)
+        child_row = session_row(db, child)
         assert child_row is not None
         assert child_row["user_id"] == "tg-user-42"
 class TestFallbackStreakFollowsRotation:

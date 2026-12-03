@@ -3498,9 +3498,16 @@ def format_reply_pointer(event, message_text: str) -> str:
         return message_text
     if reply_text := getattr(event, "reply_to_text", None):
         # The native event already carries the complete quote; preserve later list items and code.
-        reply_snippet = reply_text
-        who = " your previous message" if getattr(event, "reply_to_is_own_message", False) else ""
-        return f'[Replying to{who}: "{reply_snippet}"]\n\n{message_text}'
+        # upstream's reply_pointer frames a quoted cron delivery as a past report, not a request.
+        from gateway.inbound_reply_context import reply_pointer
+        source = getattr(event, "source", None)
+        replied_to = (
+            (getattr(source, "platform", None), getattr(source, "chat_id", None), event.reply_to_message_id)
+            if source is not None else None
+        )
+        pointer = reply_pointer(
+            reply_text, own_message=bool(getattr(event, "reply_to_is_own_message", False)), replied_to=replied_to)
+        return f"{pointer}\n\n{message_text}"
 
     from terminal_backends.credential_files import to_agent_visible_cache_path
 

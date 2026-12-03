@@ -11,7 +11,7 @@ host.
 
 import shlex
 
-from tools.environments.file_sync import quoted_purge_command, synced_subtree_roots
+from terminal_backends.file_sync import quoted_purge_command, synced_subtree_roots
 
 
 def test_synced_subtree_roots_cover_every_sync_source():

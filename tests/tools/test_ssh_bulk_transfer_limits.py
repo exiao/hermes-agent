@@ -5,7 +5,7 @@ import subprocess
 
 import pytest
 
-from tools.environments.ssh import (
+from terminal_backends.ssh import (
     _BULK_UPLOAD_BYTES_PER_SEC,
     _BULK_UPLOAD_MAX_TIMEOUT,
     _BULK_UPLOAD_MIN_TIMEOUT,

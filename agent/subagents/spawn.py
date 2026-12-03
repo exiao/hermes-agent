@@ -126,7 +126,7 @@ def _is_mcp_toolset(name: str) -> bool:
 
 def _resolve_child_toolsets(parent_agent, toolsets, effective_role):
     """Fork-safe child surface: normalize aliases, intersect, then apply exact deny toolsets."""
-    from tools.delegate_tool_toolsets import (
+    from agent.subagents.toolsets import (
         DEFAULT_TOOLSETS, _blocked_toolsets_for_role, _strip_blocked_tools)
     parent_enabled = getattr(parent_agent, "enabled_toolsets", None)
     if parent_enabled is not None:
@@ -150,7 +150,7 @@ def _resolve_child_toolsets(parent_agent, toolsets, effective_role):
     if toolsets is not None:
         child_toolsets = _strip_blocked_tools([
             name for name in (_normalize_toolset_names(toolsets) or []) if name in expanded])
-        if child_toolsets and is_truthy_value(_load_config().get("inherit_mcp_toolsets"), default=True):
+        if child_toolsets and delegate_tool_config._get_inherit_mcp_toolsets():
             for name in sorted(parent_toolsets):
                 canonical_name = canonical.get(str(name).lower(), name)
                 if _is_mcp_toolset(canonical_name) and canonical_name not in child_toolsets:
