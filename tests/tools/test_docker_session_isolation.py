@@ -30,8 +30,9 @@ import os
 
 import pytest
 
-from tools import terminal_tool, terminal_tool_backends
-from tools.terminal_tool_lifecycle import is_persistent_env
+from tools import terminal_tool
+from terminal_backends import backends as terminal_tool_backends
+from terminal_backends.lifecycle import is_persistent_env
 
 
 @pytest.fixture(autouse=True)
@@ -299,13 +300,14 @@ class TestRecordedHostCwdDiscardedOnContainers:
         )
         assert cwd == "/workspace/subdir"
 
-    def test_host_record_kept_for_local_backend(self):
-        terminal_tool.record_session_cwd("sess-1", "/home/me/project")
+    def test_host_record_kept_for_local_backend(self, tmp_path):
+        # Fork: a deleted local cwd is dropped, so record one that exists.
+        terminal_tool.record_session_cwd("sess-1", str(tmp_path))
         cwd = terminal_tool._resolve_command_cwd(
             workdir=None, default_cwd="/anything",
             session_key="sess-1", env_type="local",
         )
-        assert cwd == "/home/me/project"
+        assert cwd == str(tmp_path)
 
     def test_explicit_workdir_still_wins(self):
         terminal_tool.record_session_cwd("sess-1", "/workspace/a")

@@ -215,15 +215,19 @@ async def test_compress_command_passes_session_db_and_persists_rotated_session()
 
     assert "Compressed:" in result
     mock_agent_cls.assert_called_once()
-    assert mock_agent_cls.call_args.kwargs["session_db"] is runner._session_db
+    # The temp agent is handed the runner's storage handle (upstream replaced ``session_db=`` with
+    # ``persistence=``) so _compress_context can actually rotate and persist.
+    assert "persistence" in mock_agent_cls.call_args.kwargs
+    assert mock_agent_cls.call_args.kwargs["persistence"] is runner.persistence
     # The continuation row _compress_context creates must record the real
     # gateway platform, not fall back to source='cli' (which hides post-
     # compression messages from source-filtered SessionDB searches).
     assert mock_agent_cls.call_args.kwargs["platform"] == "telegram"
     assert mock_agent_cls.call_args.kwargs["chat_id"] == "c1"
     runner.session_store._save.assert_called_once()
-    runner.session_store.rewrite_transcript.assert_called_once_with(
-        "sess-2", compressed
+    # The rotated child is made durable (rewritten unless already published) before the repoint.
+    runner.session_store.persist_rotated_compression_child.assert_called_once_with(
+        "sess-1", "sess-2", compressed
     )
     runner.session_store.update_session.assert_called_once_with(
         build_session_key(_make_source()), last_prompt_tokens=0
@@ -254,8 +258,9 @@ async def test_compress_command_does_not_repoint_session_when_transcript_write_f
     runner = _make_runner(history)
     runner._session_db = object()
     session_entry = runner.session_store.get_or_create_session.return_value
-    # Simulate the canonical DB write failing (lock contention, ENOSPC, ...).
-    runner.session_store.rewrite_transcript = MagicMock(return_value=False)
+    # Simulate the canonical DB write failing (lock contention, ENOSPC, ...): the rotated child
+    # could not be made durable.
+    runner.session_store.persist_rotated_compression_child = MagicMock(return_value=False)
     # Telegram topic re-binding must never run on the failure path.
     runner._sync_telegram_topic_binding = MagicMock()
 
@@ -484,13 +489,17 @@ async def test_compress_here_in_place_persists_rejoined_tail():
     ):
         await runner._handle_compress_command(_make_event("/compress here 2"))
 
-    # The rejoined head+tail must be re-persisted non-destructively, and the
-    # destructive rewrite path must NOT be used.
-    fake_db.archive_and_compact.assert_called_once()
-    persisted = fake_db.archive_and_compact.call_args.args[1]
-    # Tail (the last kept exchanges) must be present in the persisted set.
-    assert {"role": "user", "content": "five"} in persisted
-    assert {"role": "assistant", "content": "six"} in persisted
+    # The in-place commit itself now stores the kept tail: compress_now hands it to
+    # _compress_context as ``verbatim_tail`` (upstream moved the re-persist out of the handler),
+    # so the kept recent exchanges land in the live set with the compressed head.
+    kwargs = agent_instance._compress_context.call_args.kwargs
+    tail = [{k: m[k] for k in ("role", "content")} for m in kwargs["verbatim_tail"]]
+    assert {"role": "user", "content": "five"} in tail
+    assert {"role": "assistant", "content": "six"} in tail
+    # Only the head was summarized; the tail was not fed to the summarizer.
+    head = agent_instance._compress_context.call_args.args[0]
+    assert {"role": "assistant", "content": "six"} not in head
+    # The destructive rewrite path must NOT be used.
     runner.session_store.rewrite_transcript.assert_not_called()
 
 
@@ -854,15 +863,17 @@ def test_rotated_compress_keeps_atomically_published_foreign_tail(tmp_path, monk
     ``fitness`` row is a multiplexed named profile: its child is published in
     ``profiles/fitness/state.db`` before the routing index knows the child id.
     """
-    import hermes_state
     from gateway.slash_commands_session import GatewaySessionCommandsMixin
     from gateway.session import AsyncSessionStore, SessionStore
+    from persistence.conversation.lineage import CompressionChild
+    from persistence.conversation.messages import NewMessage
+    from tests.fixtures.storage_read import transcript_rows
+    from tests.fixtures.storage_seed import seed_messages, seed_session
 
     root = tmp_path / "hermes"
     (root / "profiles" / "fitness").mkdir(parents=True)
     (root / "profiles" / "fitness" / "config.yaml").write_text("{}\n", encoding="utf-8")
     monkeypatch.setenv("HERMES_HOME", str(root))
-    monkeypatch.setattr(hermes_state, "DEFAULT_DB_PATH", hermes_state._IMPORT_DEFAULT_DB_PATH)
     store = SessionStore(sessions_dir=root / "sessions", config=GatewayConfig(multiplex_profiles=True))
     parent, child = "parent", "child"
     entry = SessionEntry(
@@ -871,16 +882,16 @@ def test_rotated_compress_keeps_atomically_published_foreign_tail(tmp_path, monk
         platform=Platform.DISCORD, chat_type="thread",
     )
     store._entries[entry.session_key] = entry
-    db = store._db_for_key(entry.session_key)
-    db.create_session(parent, "discord")
-    db.append_message(parent, "assistant", "old turn")
-    watermark = db.get_active_message_watermark(parent)
-    db.append_message(parent, "assistant", "concurrent foreign turn")
-    ceiling = db.get_active_message_watermark(parent)
+    db = store._persistence_for_key(entry.session_key)
+    seed_session(db, parent, "discord")
+    seed_messages(db, parent, {"role": "assistant", "content": "old turn"})
+    watermark = db.messages.active_watermark(parent).last_active
+    seed_messages(db, parent, {"role": "assistant", "content": "concurrent foreign turn"})
+    ceiling = db.messages.active_watermark(parent).last_active
     handoff = [{"role": "assistant", "content": "compressed summary"}]
-    db.publish_compression_child(
-        parent_session_id=parent, child_session_id=child, source="discord",
-        messages=handoff, watermark=watermark, watermark_ceiling=ceiling,
+    db.lineage.publish_compression_child(
+        parent, CompressionChild(session_id=child, source="discord"),
+        [NewMessage.from_live(m) for m in handoff], watermark=watermark, watermark_ceiling=ceiling,
         require_compression_lease=False,
     )
 
@@ -897,7 +908,7 @@ def test_rotated_compress_keeps_atomically_published_foreign_tail(tmp_path, monk
         asyncio.run(GatewaySessionCommandsMixin._persist_manual_compression(
             runner, agent, entry, _make_source(), handoff))
         assert entry.session_id == child
-        assert [m["content"] for m in db.get_messages(child)] == [
+        assert [m["content"] for m in transcript_rows(db, child)] == [
             "compressed summary", "concurrent foreign turn",
         ]
     finally:

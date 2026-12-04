@@ -7,7 +7,7 @@ config.yaml.
 """
 
 from tools import terminal_tool
-from tools.environments import docker as docker_env
+from terminal_backends import docker as docker_env
 
 
 def test_terminal_env_config_reads_docker_network_toggle(monkeypatch):
@@ -18,28 +18,6 @@ def test_terminal_env_config_reads_docker_network_toggle(monkeypatch):
     assert config["docker_network"] is False
 
 
-def test_container_config_carries_docker_network(monkeypatch):
-    """A container_config with docker_run_as_host_user must carry docker_network.
-
-    Otherwise that code path silently falls back to networked containers while
-    the terminal path honors the lockdown (the probe/exec asymmetry reported on
-    issue #46358).
-
-    Previously asserted by parsing each sibling module's source for inline
-    dicts. All callers now share ``build_container_config``, so the invariant
-    is checked once against the real value the toggle produces.
-    """
-    monkeypatch.setenv("TERMINAL_DOCKER_NETWORK", "false")
-    config = terminal_tool._get_env_config()
-
-    from tools.terminal_tool_backends import _container_config_from_config
-
-    cc = _container_config_from_config(config)
-
-    assert "docker_run_as_host_user" in cc
-    assert cc["docker_network"] is False
-
-
 def test_every_sandbox_creator_passes_the_full_container_config(monkeypatch):
     """The terminal tool, execute_code and the prompt backend-probe must hand ``_create_environment``
     the SAME container_config keys. Each used to keep a private (key, default) table and drifted:
@@ -47,7 +25,7 @@ def test_every_sandbox_creator_passes_the_full_container_config(monkeypatch):
     execute_code lost ``docker_extra_args``/``docker_forward_env``/``docker_env`` (#84027/#100019)."""
     from agent import prompt_builder
     from tools import code_execution_tool
-    import tools.terminal_tool_backends as backends
+    from terminal_backends import backends
 
     config = {"env_type": "docker", "cwd": "/root", "timeout": 60, "docker_network": False,
               "docker_extra_args": ["--user", "1009:1009"], "docker_forward_env": ["DATABASE_URL"],
@@ -237,10 +215,10 @@ def test_pin_verdict_reaches_docker_environment_through_the_terminal_tool(monkey
     (``_CONTAINER_KEYS`` is an allowlist): a pinned image that the builder never sees is a pin
     the runtime never honours, and the approval would silently do nothing."""
     from tools import terminal_tool as tt
-    from tools.terminal_tool_backends import _build_docker_env, _container_config_from_config
+    from terminal_backends.backends import _build_docker_env, _container_config_from_config
 
     seen = {}
-    monkeypatch.setattr("tools.terminal_tool_backends._DockerEnvironment",
+    monkeypatch.setattr("terminal_backends.backends._DockerEnvironment",
                         lambda **kw: seen.update(kw) or object())
     monkeypatch.setattr(tt, "_maybe_reap_docker_orphans", lambda cc: None)
     monkeypatch.setattr(tt, "_docker_session_isolation_enabled", lambda: False)

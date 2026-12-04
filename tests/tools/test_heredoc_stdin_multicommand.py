@@ -21,7 +21,7 @@ from pathlib import Path
 
 import pytest
 
-from tools.environments.base import BaseEnvironment
+from terminal_backends.environment import BaseEnvironment
 
 
 # The real shape emitted by FileOperations._atomic_write: a multi-command

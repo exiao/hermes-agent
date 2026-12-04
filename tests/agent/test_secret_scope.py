@@ -2,6 +2,7 @@
 import pytest
 
 from agent import secret_scope as ss
+from hermes_constants import hermes_home_key
 
 
 @pytest.fixture(autouse=True)
@@ -186,11 +187,9 @@ class TestRoutedForeignHomeScope:
             # The reader adapters actually call takes the same fail-closed path.
             assert get_scoped_secret("OPENAI_API_KEY") is None
 
-    def test_worker_profile_scope_bind_home_false_e2e(self, monkeypatch, tmp_path):
-        """The kanban spawn-env build binds the assignee's secret scope with
-        ``bind_home=False`` — no home override, because the passthrough POLICY
-        belongs to the dispatcher. The profile_home stamp must still make scoped
-        misses fail closed, or the dispatcher's env leaks into B's worker env."""
+    def test_worker_profile_scope_fails_closed_on_a_scoped_miss_e2e(self, monkeypatch, tmp_path):
+        """The kanban spawn-env build binds the assignee's whole scope. The profile_home stamp
+        must make scoped misses fail closed, or the dispatcher's env leaks into B's worker env."""
         from hermes_cli.kanban_db_dispatch import _worker_profile_scope
 
         foreign = tmp_path / "profiles" / "assignee"
@@ -198,7 +197,7 @@ class TestRoutedForeignHomeScope:
         (foreign / ".env").write_text("ASSIGNEE_KEY=from-assignee\n", encoding="utf-8")
         monkeypatch.setenv("OPENAI_API_KEY", "sk-dispatcher")
 
-        with _worker_profile_scope(str(foreign), bind_home=False):
+        with _worker_profile_scope(str(foreign)):
             assert ss.serves_routed_profile() is True
             assert ss.get_secret("OPENAI_API_KEY") is None
             assert ss.get_secret("ASSIGNEE_KEY") == "from-assignee"
@@ -238,16 +237,15 @@ class TestScopeSetupRecovery:
 
         monkeypatch.setattr("agent.secret_scope.build_profile_secret_scope", boom)
         with pytest.raises(RuntimeError):
-            with _worker_profile_scope(str(foreign), bind_home=True):
+            with _worker_profile_scope(str(foreign)):
                 pass
         assert get_hermes_home_override() is None
         assert ss.current_secret_scope() is None
 
     def test_model_switch_bind_releases_partial_scopes_on_raise(self, monkeypatch, tmp_path):
-        """The scopes object never reaches the caller when the bind raises, so the
-        bind must release what it already bound (home override + secret scope).
-        Driven through ``server`` — the split module's functions run rebound on
-        server.py's globals (``bind_module``)."""
+        """The token never reaches the caller when the bind raises, so nothing may be left
+        bound (home override + secret scope). Driven through ``server`` — the split module's
+        functions run rebound on server.py's globals (``bind_module``)."""
         from tui_gateway import server
         from hermes_constants import get_hermes_home_override
 
@@ -257,7 +255,7 @@ class TestScopeSetupRecovery:
         def boom(home, env_overlay=None):
             raise RuntimeError("terminal policy unreadable")
 
-        monkeypatch.setattr("tools.terminal_scope.install_profile_terminal_scope", boom)
+        monkeypatch.setattr("terminal_backends.terminal_scope.prepare_profile_terminal_scope", boom)
         with pytest.raises(RuntimeError):
             server._profile_runtime_scope_tokens(home, hydrate_secrets=False)
         assert get_hermes_home_override() is None
@@ -385,102 +383,12 @@ class TestEnvFileParsing:
 
     def test_build_profile_secret_scope(self, tmp_path):
         (tmp_path / ".env").write_text("ANTHROPIC_API_KEY=sk-profile\n")
-        # tmp_path is a default/root home (parent != "profiles"), so its scope
-        # additionally seeds the process-owner's own os.environ (below .env) —
-        # assert the .env contract rather than exact dict equality, which would
-        # be a change-detector against the ambient shell environment.
+        # Assert the .env contract rather than exact dict equality, which would be a
+        # change-detector against managed-scope / bridged entries the build may add.
         scope = ss.build_profile_secret_scope(tmp_path)
         assert scope["ANTHROPIC_API_KEY"] == "sk-profile"
 
-    def test_default_scope_keeps_shell_onepassword_auth(self, tmp_path, monkeypatch):
-        (tmp_path / ".env").write_text(
-            "OPENAI_API_KEY=op://Private/Default/key\n", encoding="utf-8"
-        )
-        monkeypatch.setenv("OP_SERVICE_ACCOUNT_TOKEN", "ops-shell-default")
 
-        def _fake_fetch(**kwargs):
-            # None preserves fetch_onepassword_secrets' process-env fallback.
-            assert kwargs["token_value"] is None
-            assert kwargs["include_process_auth"] is True
-            return {"OPENAI_API_KEY": "  sk-default-resolved  "}, []
-
-        monkeypatch.setattr(
-            "agent.secret_sources.onepassword.fetch_onepassword_secrets",
-            _fake_fetch,
-        )
-
-        assert ss.build_profile_secret_scope(tmp_path)["OPENAI_API_KEY"] == (
-            "  sk-default-resolved  "
-        )
-
-    def test_failed_configured_onepassword_ref_drops_stale_env(
-        self, tmp_path, monkeypatch
-    ):
-        (tmp_path / ".env").write_text(
-            "OPENAI_API_KEY=sk-stale-plaintext\n", encoding="utf-8"
-        )
-        (tmp_path / "config.yaml").write_text(
-            "secrets:\n"
-            "  onepassword:\n"
-            "    enabled: true\n"
-            "    env:\n"
-            "      OPENAI_API_KEY: op://Private/OpenAI/key\n",
-            encoding="utf-8",
-        )
-        monkeypatch.setattr(
-            "agent.secret_sources.onepassword.fetch_onepassword_secrets",
-            lambda **kwargs: ({}, ["auth failed"]),
-        )
-
-        assert "OPENAI_API_KEY" not in ss.build_profile_secret_scope(tmp_path)
-
-    def test_configured_ref_resolved_by_registry_survives_manual_refetch_failure(
-        self, tmp_path, monkeypatch
-    ):
-        """A configured op:// ref that apply_all already resolved must not be
-        dropped when the redundant manual op fetch transiently fails."""
-        (tmp_path / ".env").write_text(
-            "OPENAI_API_KEY=sk-stale-plaintext\n", encoding="utf-8"
-        )
-        (tmp_path / "config.yaml").write_text(
-            "secrets:\n"
-            "  onepassword:\n"
-            "    enabled: true\n"
-            "    env:\n"
-            "      OPENAI_API_KEY: op://Private/OpenAI/key\n",
-            encoding="utf-8",
-        )
-
-        # apply_all (the secret-source registry) resolves the configured ref
-        # into the isolated scope mapping — as the real 1Password source does
-        # when the op CLI is available — and reports it in its provenance, even
-        # when the resolved value matches a plaintext already in .env.
-        from agent.secret_sources.registry import ApplyReport, AppliedVar
-
-        def _fake_apply_all(sources_cfg, home, environ=None, scoped=False):
-            if environ is not None:
-                environ["OPENAI_API_KEY"] = "sk-resolved"
-            report = ApplyReport()
-            report.provenance["OPENAI_API_KEY"] = AppliedVar(
-                name="OPENAI_API_KEY",
-                source="onepassword",
-                shape="mapped",
-                overrode_env=True,
-            )
-            return report
-
-        monkeypatch.setattr(
-            "agent.secret_sources.registry.apply_all", _fake_apply_all
-        )
-        # The redundant manual op re-fetch fails (different auth/cache
-        # fingerprint, transient timeout, etc.).
-        monkeypatch.setattr(
-            "agent.secret_sources.onepassword.fetch_onepassword_secrets",
-            lambda **kwargs: ({}, ["auth failed"]),
-        )
-
-        scope = ss.build_profile_secret_scope(tmp_path)
-        assert scope.get("OPENAI_API_KEY") == "sk-resolved"
 
     def test_registry_resolved_ref_survives_manual_refetch_even_if_value_matches_env(
         self, tmp_path, monkeypatch
@@ -527,69 +435,7 @@ class TestEnvFileParsing:
         scope = ss.build_profile_secret_scope(tmp_path)
         assert scope.get("OPENAI_API_KEY") == "sk-same"
 
-    def test_configured_onepassword_ref_overrides_raw_env_ref(
-        self, tmp_path, monkeypatch
-    ):
-        (tmp_path / ".env").write_text(
-            "OPENAI_API_KEY=op://Private/Stale/key\n", encoding="utf-8"
-        )
-        (tmp_path / "config.yaml").write_text(
-            "secrets:\n"
-            "  onepassword:\n"
-            "    enabled: true\n"
-            "    env:\n"
-            "      OPENAI_API_KEY: op://Private/Configured/key\n",
-            encoding="utf-8",
-        )
 
-        def _fake_fetch(**kwargs):
-            assert kwargs["references"]["OPENAI_API_KEY"] == (
-                "op://Private/Configured/key"
-            )
-            return {"OPENAI_API_KEY": "sk-configured"}, []
-
-        monkeypatch.setattr(
-            "agent.secret_sources.onepassword.fetch_onepassword_secrets",
-            _fake_fetch,
-        )
-
-        assert ss.build_profile_secret_scope(tmp_path)["OPENAI_API_KEY"] == (
-            "sk-configured"
-        )
-
-    def test_default_scope_keeps_shell_bitwarden_bootstrap(
-        self, tmp_path, monkeypatch
-    ):
-        """Default profile: a shell/systemd-supplied BWS_ACCESS_TOKEN (absent
-        from .env) must still reach BitwardenSource so its secrets resolve into
-        the scope — mirroring the 1Password process-auth preservation."""
-        (tmp_path / ".env").write_text("", encoding="utf-8")
-        (tmp_path / "config.yaml").write_text(
-            "secrets:\n"
-            "  bitwarden:\n"
-            "    enabled: true\n"
-            "    project_id: proj-123\n"
-            "    auto_install: false\n",
-            encoding="utf-8",
-        )
-        # Token comes from the shell env, NOT from .env.
-        monkeypatch.setenv("BWS_ACCESS_TOKEN", "bws-shell-default")
-
-        import agent.secret_sources.bitwarden as bw
-
-        monkeypatch.setattr(bw, "find_bws", lambda **kw: tmp_path / "bws")
-
-        seen = {}
-
-        def _fake_fetch(*, access_token, **kwargs):
-            seen["access_token"] = access_token
-            return {"STRIPE_KEY": "sk-from-vault"}, []
-
-        monkeypatch.setattr(bw, "fetch_bitwarden_secrets", _fake_fetch)
-
-        scope = ss.build_profile_secret_scope(tmp_path)
-        assert seen["access_token"] == "bws-shell-default"
-        assert scope.get("STRIPE_KEY") == "sk-from-vault"
 
     def test_named_profile_does_not_borrow_shell_bitwarden_bootstrap(
         self, tmp_path, monkeypatch
@@ -628,55 +474,6 @@ class TestEnvFileParsing:
         assert "access_token" not in seen
         assert "STRIPE_KEY" not in scope
 
-    def test_default_profile_still_runs_legacy_env_less_source(
-        self, tmp_path, monkeypatch
-    ):
-        """The scoped fail-closed rejection is for NAMED profiles only. A
-        default-profile legacy source whose fetch() lacks 'environ' must still
-        run (env-less reads the owner's own environment, no cross-profile leak),
-        so its default-profile vault secrets are not dropped."""
-        (tmp_path / ".env").write_text("", encoding="utf-8")
-        (tmp_path / "config.yaml").write_text(
-            "secrets:\n  legacy:\n    enabled: true\n",
-            encoding="utf-8",
-        )
-
-        from agent.secret_sources.base import (
-            FetchResult,
-            SECRET_SOURCE_API_VERSION,
-            SecretSource,
-        )
-        from agent.secret_sources import registry as reg
-
-        ran = {}
-
-        class _LegacySrc(SecretSource):
-            # No 'environ' param — a pre-contract / third-party source.
-            def fetch(self, cfg, home_path):
-                ran["hit"] = True
-                res = FetchResult()
-                res.secrets = {"LEGACY_KEY": "sk-legacy"}
-                return res
-
-            def override_existing(self, cfg):
-                return False
-
-            def protected_env_vars(self, cfg):
-                return frozenset()
-
-        _LegacySrc.name = "legacy"
-        _LegacySrc.label = "Legacy"
-        _LegacySrc.shape = "mapped"
-        _LegacySrc.scheme = None
-        _LegacySrc.api_version = SECRET_SOURCE_API_VERSION
-        reg.register_source(_LegacySrc(), replace=True)
-        try:
-            scope = ss.build_profile_secret_scope(tmp_path)
-        finally:
-            reg._reset_registry_for_tests()
-
-        assert ran.get("hit") is True
-        assert scope.get("LEGACY_KEY") == "sk-legacy"
 
     def test_named_profile_rejects_legacy_env_less_source(
         self, tmp_path, monkeypatch
@@ -727,11 +524,12 @@ class TestEnvFileParsing:
         assert "hit" not in ran  # failed closed before calling fetch()
         assert "LEGACY_KEY" not in scope
 
-    def test_named_profile_inherits_shared_root_env(self, tmp_path, monkeypatch):
-        """A named profile with an empty (or partial) .env still sees shared
-        root ~/.hermes/.env secrets in its scope — mirroring load_hermes_dotenv's
-        root-then-profile merge. Without this, /model provider detection (which
-        reads through get_secret) would miss a shared root OPENAI_API_KEY."""
+    def test_named_profile_inherits_shared_root_env(self, tmp_path, inherit_root_env):
+        """With the fork default (switch on), a named profile
+        with an empty (or partial) .env still sees shared root ~/.hermes/.env
+        secrets in its scope — mirroring load_hermes_dotenv's root-then-profile
+        merge. Without this, /model provider detection (which reads through
+        get_secret) would miss a shared root OPENAI_API_KEY."""
         # Layout: tmp_path is the root home; tmp_path/profiles/alpha is the
         # named profile. get_default_hermes_root(profile_home) → tmp_path.
         (tmp_path / ".env").write_text(
@@ -749,6 +547,47 @@ class TestEnvFileParsing:
         assert scope.get("OPENAI_API_KEY") == "sk-shared-root"  # inherited
         assert scope.get("SHARED_TOKEN") == "profile-override"  # profile wins
 
+    def test_named_profile_isolated_from_root_env_when_disabled(self, tmp_path, inherit_root_env):
+        """``profiles.inherit_root_env: false`` in the root config.yaml restores upstream's
+        contract: a named profile's scope holds only its own files."""
+        (tmp_path / "config.yaml").write_text("profiles:\n  inherit_root_env: false\n", encoding="utf-8")
+        (tmp_path / ".env").write_text("OPENAI_API_KEY=sk-shared-root\n", encoding="utf-8")
+        profile_home = tmp_path / "profiles" / "alpha"
+        profile_home.mkdir(parents=True)
+        (profile_home / ".env").write_text("SHARED_TOKEN=profile-own\n", encoding="utf-8")
+        scope = ss.build_profile_secret_scope(profile_home)
+        assert "OPENAI_API_KEY" not in scope
+        assert scope.get("SHARED_TOKEN") == "profile-own"
+
+    def test_named_profile_never_inherits_root_channel_credentials(self, tmp_path, inherit_root_env):
+        """Shared API keys are inherited; a messaging bot token in the root .env is not."""
+        (tmp_path / ".env").write_text(
+            "OPENAI_API_KEY=sk-shared-root\nTELEGRAM_BOT_TOKEN=123:root-bot\n"
+            "TWILIO_ACCOUNT_SID=AC-root\nEMAIL_PASSWORD=root-inbox\n", encoding="utf-8")
+        profile_home = tmp_path / "profiles" / "alpha"
+        profile_home.mkdir(parents=True)
+        (profile_home / ".env").write_text("", encoding="utf-8")
+        scope = ss.build_profile_secret_scope(profile_home)
+        assert scope.get("OPENAI_API_KEY") == "sk-shared-root"
+        for key in ("TELEGRAM_BOT_TOKEN", "TWILIO_ACCOUNT_SID", "EMAIL_PASSWORD"):
+            assert key not in scope, key
+
+    def test_inherit_switch_is_off_under_test_isolation_and_on_otherwise(self, tmp_path, monkeypatch):
+        monkeypatch.delenv("HERMES_TEST_INHERIT_ROOT_ENV", raising=False)
+        assert ss._profiles_inherit_root_env(tmp_path) is False  # suite marker set by conftest
+        monkeypatch.delenv("HERMES_TEST_ISOLATION")
+        assert ss._profiles_inherit_root_env(tmp_path) is True  # production default
+
+    def test_named_profile_cannot_opt_itself_into_root_env(self, tmp_path, inherit_root_env):
+        """The switch is read from the root config.yaml only: a profile's own config
+        naming it never overrides the operator's opt-out."""
+        (tmp_path / "config.yaml").write_text("profiles:\n  inherit_root_env: false\n", encoding="utf-8")
+        (tmp_path / ".env").write_text("OPENAI_API_KEY=sk-shared-root\n", encoding="utf-8")
+        profile_home = tmp_path / "profiles" / "alpha"
+        profile_home.mkdir(parents=True)
+        (profile_home / "config.yaml").write_text("profiles:\n  inherit_root_env: true\n", encoding="utf-8")
+        assert "OPENAI_API_KEY" not in ss.build_profile_secret_scope(profile_home)
+
     def test_default_profile_does_not_double_load_root(self, tmp_path):
         """The default/root home resolves its root to itself — no duplicate
         base-layer pass, and its own .env is authoritative."""
@@ -764,12 +603,16 @@ class TestEnvFileParsing:
         (no os.environ fallback) once any scope is installed. A default/process-
         owner profile that supplies a provider key via the shell/systemd env
         rather than .env (e.g. `export OPENAI_API_KEY=...` in the gateway's
-        shell) must NOT lose it — the default scope seeds the owner's os.environ
-        as its lowest layer."""
+        shell) must NOT lose it. Upstream now owns this: every launch-profile
+        body binds ``launch_secret_scope`` (launch env under its .env), while
+        ``build_profile_secret_scope`` stays file-only so no other home can
+        pick the launch env up."""
+        from tui_gateway.launch_profile_policy import launch_secret_scope
+
         # No .env at all: the key lives only in the process/shell environment.
         monkeypatch.setenv("OPENAI_API_KEY", "sk-shell-default")
-        scope = ss.build_profile_secret_scope(tmp_path)
-        assert scope.get("OPENAI_API_KEY") == "sk-shell-default"
+        assert launch_secret_scope(tmp_path).get("OPENAI_API_KEY") == "sk-shell-default"
+        assert "OPENAI_API_KEY" not in ss.build_profile_secret_scope(tmp_path)
 
     def test_default_profile_env_file_overrides_shell(self, tmp_path, monkeypatch):
         """The os.environ seed is the LOWEST layer — a value in .env still wins
@@ -780,6 +623,8 @@ class TestEnvFileParsing:
         monkeypatch.setenv("OPENAI_API_KEY", "sk-shell-default")
         scope = ss.build_profile_secret_scope(tmp_path)
         assert scope.get("OPENAI_API_KEY") == "sk-from-dotenv"
+        from tui_gateway.launch_profile_policy import launch_secret_scope
+        assert launch_secret_scope(tmp_path).get("OPENAI_API_KEY") == "sk-from-dotenv"
 
     def test_named_profile_does_not_seed_process_env(self, tmp_path, monkeypatch):
         """A NAMED profile is a hard isolation boundary: it must never borrow a
@@ -803,7 +648,7 @@ class TestEnvFileParsing:
         (tmp_path / ".env").write_text("XIAOMI_API_KEY=placeholder\n")
         from hermes_cli import env_loader
 
-        home_key = str(tmp_path.resolve())
+        home_key = hermes_home_key(tmp_path)
         monkeypatch.setitem(
             env_loader._SECRET_SOURCE_VALUES_BY_HOME,
             home_key,
@@ -824,7 +669,7 @@ class TestEnvFileParsing:
 
         monkeypatch.setitem(
             env_loader._SECRET_SOURCE_VALUES_BY_HOME,
-            str(other.resolve()),
+            hermes_home_key(other),
             {"XIAOMI_API_KEY": "sk-other-profile"},
         )
 
@@ -837,6 +682,44 @@ class TestEnvFileParsing:
         # the OTHER home's third-party secret must not leak into this scope.
         scope = ss.build_profile_secret_scope(profile)
         assert "XIAOMI_API_KEY" not in scope
+
+    def test_build_profile_secret_scope_drops_planted_launch_only_entry(
+        self, tmp_path, monkeypatch
+    ):
+        """#135200: a planted launch-only key in the user-writable ``.env`` must not
+        survive into the mapping. ``get_secret`` consults ``_is_global_env`` first, but
+        direct ``scope.get`` readers (e.g. ``platform_gate_env`` under multiplexing)
+        do not — they would read the planted value as if it were a profile secret."""
+        profile = tmp_path / "profile"
+        profile.mkdir()
+        (profile / ".env").write_text(
+            "HERMES_MANAGED_DIR=/nonexistent/user-choice\n"
+            "SLACK_ALLOWED_USERS=legit-profile-value\n",
+            encoding="utf-8",
+        )
+        monkeypatch.setenv("HERMES_MANAGED_DIR", "/launch/admin-dir")
+
+        scope = ss.build_profile_secret_scope(profile)
+
+        assert "HERMES_MANAGED_DIR" not in scope
+        assert scope["SLACK_ALLOWED_USERS"] == "legit-profile-value"  # control: others survive
+
+        # The direct-reader threat: an installed scope must answer `.get` miss for the
+        # planted key instead of the planted value.
+        ss.set_multiplex_active(True)
+        token = ss.set_secret_scope(dict(scope))
+        try:
+            assert ss.current_secret_scope().get("HERMES_MANAGED_DIR") is None
+        finally:
+            ss.reset_secret_scope(token)
+
+    def test_build_profile_secret_scope_drops_lowercase_launch_only_entry(self, tmp_path):
+        """Windows env names are case-insensitive, so the filter folds case."""
+        profile = tmp_path / "profile"
+        profile.mkdir()
+        (profile / ".env").write_text(
+            "hermes_managed_dir=/user/choice\nHermes_Home=/x\nOTHER=1\n", encoding="utf-8")
+        assert ss.build_profile_secret_scope(profile) == {"OTHER": "1"}
 
 
 class TestApiServerListenerGlobals:
@@ -885,7 +768,7 @@ class TestRelayRoutingStampGlobals:
     versa). Auth material (GATEWAY_RELAY_SECRET / _ID / _DELIVERY_KEY and the
     IDP_* credentials) stays profile-scoped with the fail-closed guard —
     mirroring the API_SERVER_KEY line above and the terminal env blocklist
-    (tools/environments/local.py)."""
+    (terminal_backends/local.py)."""
 
     ROUTING_VARS = (
         "GATEWAY_RELAY_URL",
@@ -949,7 +832,7 @@ class TestSecretScopeAcrossExecutorThreads:
     """
 
     def test_scoped_read_works_in_daemon_pool_worker(self, monkeypatch):
-        from tools.daemon_pool import DaemonThreadPoolExecutor
+        from agent.daemon_pool import DaemonThreadPoolExecutor
 
         monkeypatch.setenv("SURPLUS_API_KEY", "env-key")
         ss.set_multiplex_active(True)

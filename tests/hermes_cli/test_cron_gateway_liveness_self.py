@@ -22,6 +22,7 @@ import hermes_cli.cron as cron_mod
 import hermes_cli.gateway as gateway_mod
 
 
+@pytest.mark.spawns_gateway_lookalike  # a fake gateway script under tmp_path, reaped below
 def test_liveness_true_when_gateway_process_holds_runtime_lock(tmp_path, monkeypatch):
     """A live gateway-like process is recognized through the real status path."""
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))

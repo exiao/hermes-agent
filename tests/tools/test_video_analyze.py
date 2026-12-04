@@ -243,12 +243,12 @@ class TestVideoToolsetRegistration:
     def test_in_core_tools(self):
         """video_analyze ships in _HERMES_CORE_TOOLS (video toolset enabled by
         default — see patch note enable-video-toolset-default.md)."""
-        from toolsets import _HERMES_CORE_TOOLS
+        from tools.toolsets import _HERMES_CORE_TOOLS
         assert "video_analyze" in _HERMES_CORE_TOOLS
 
     def test_in_video_toolset_definition(self):
         """Toolset 'video' should contain video_analyze."""
-        from toolsets import TOOLSETS
+        from tools.toolsets import TOOLSETS
         assert "video" in TOOLSETS
         assert "video_analyze" in TOOLSETS["video"]["tools"]
 
@@ -383,7 +383,7 @@ class TestDownloadVideoRejectsNonVideo:
         resp = self._mk_response(
             content=b"<!DOCTYPE html><html>...</html>", content_type="text/html")
         dest = tmp_path / "out.mp4"
-        with patch("tools.url_safety.create_ssrf_safe_async_client", return_value=self._patch_client(resp)), \
+        with patch("utils.url_safety.create_ssrf_safe_async_client", return_value=self._patch_client(resp)), \
              patch("tools.vision_tools.check_website_access", return_value=None):
             with pytest.raises(Exception) as exc:
                 asyncio.run(_download_video("https://example.com/page", dest, max_retries=1))
@@ -395,7 +395,7 @@ class TestDownloadVideoRejectsNonVideo:
         resp = self._mk_response(
             content=b"<html><head><title>YouTube</title></head>", content_type="")
         dest = tmp_path / "out.mp4"
-        with patch("tools.url_safety.create_ssrf_safe_async_client", return_value=self._patch_client(resp)), \
+        with patch("utils.url_safety.create_ssrf_safe_async_client", return_value=self._patch_client(resp)), \
              patch("tools.vision_tools.check_website_access", return_value=None):
             with pytest.raises(Exception) as exc:
                 asyncio.run(_download_video("https://example.com/page", dest, max_retries=1))
@@ -406,7 +406,7 @@ class TestDownloadVideoRejectsNonVideo:
         body = b"\x00\x00\x00\x18ftypmp42" + b"\x00" * 256
         resp = self._mk_response(content=body, content_type="video/mp4")
         dest = tmp_path / "out.mp4"
-        with patch("tools.url_safety.create_ssrf_safe_async_client", return_value=self._patch_client(resp)), \
+        with patch("utils.url_safety.create_ssrf_safe_async_client", return_value=self._patch_client(resp)), \
              patch("tools.vision_tools.check_website_access", return_value=None):
             result = asyncio.run(_download_video("https://example.com/clip.mp4", dest, max_retries=1))
             assert result == dest

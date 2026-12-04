@@ -75,7 +75,7 @@ def _run_job_patched(job, tmp_path, *, resolve=None, skill_view=None):
         patch("cron.scheduler_delivery._resolve_origin", return_value=None),
         patch("hermes_cli.env_loader.load_hermes_dotenv"),
         patch("hermes_cli.env_loader.reset_secret_source_cache"),
-        patch("tools.mcp_tool_discovery.discover_mcp_tools", return_value=[]),
+        patch("tools.mcp.discovery.discover_mcp_tools", return_value=[]),
     ]
     if resolve is None:
         patches.append(
@@ -142,7 +142,7 @@ class TestMissingProviderKeyBlocks:
                      patch("cron.scheduler_delivery._resolve_origin", return_value=None), \
                      patch("hermes_cli.env_loader.load_hermes_dotenv"), \
                      patch("hermes_cli.env_loader.reset_secret_source_cache"), \
-                     patch("tools.mcp_tool_discovery.discover_mcp_tools", return_value=[]), \
+                     patch("tools.mcp.discovery.discover_mcp_tools", return_value=[]), \
                      patch("hermes_cli.runtime_provider.resolve_runtime_provider",
                            side_effect=_AuthErrorFactory()), \
                      patch("cron.delivery_queue.enqueue", side_effect=fake_deliver), \
@@ -274,7 +274,7 @@ class TestOptOut:
                      patch("cron.scheduler_delivery._resolve_origin", return_value=None), \
                      patch("hermes_cli.env_loader.load_hermes_dotenv"), \
                      patch("hermes_cli.env_loader.reset_secret_source_cache"), \
-                     patch("tools.mcp_tool_discovery.discover_mcp_tools", return_value=[]), \
+                     patch("tools.mcp.discovery.discover_mcp_tools", return_value=[]), \
                      patch("hermes_cli.runtime_provider.resolve_runtime_provider",
                            side_effect=_AuthErrorFactory()), \
                      patch("cron.delivery_queue.enqueue", side_effect=fake_deliver), \
@@ -379,10 +379,12 @@ class TestDeliveryPlatform:
         job = _job(deliver="signal:group:abc=")
         adapter = object()
         loop = MagicMock()
-        delivered = []
+        queued = []
 
-        def fake_deliver(job, content, adapters=None, loop=None, *, for_failure=False):
-            delivered.append((content, adapters, loop, for_failure))
+        def fake_enqueue(execution_id, job, content, *, for_failure=False):
+            # Agent fires deliver through the durable queue the gateway drains with its live adapters.
+            queued.append((execution_id, job["deliver"], content, for_failure))
+            return {"status": "pending"}
 
         with cron_jobs.use_cron_store(tmp_path):
             cron_jobs.save_jobs([job])
@@ -390,10 +392,10 @@ class TestDeliveryPlatform:
                  patch("hermes_cli.env_loader.load_hermes_dotenv"), \
                  patch("hermes_cli.env_loader.reset_secret_source_cache"), \
                  patch("hermes_state.SessionDB", return_value=MagicMock()), \
-                 patch("tools.mcp_tool.discover_mcp_tools", return_value=[]), \
+                 patch("tools.mcp.discovery.discover_mcp_tools", return_value=[]), \
                  patch("hermes_cli.runtime_provider.resolve_runtime_provider",
                        return_value=dict(_RUNTIME)), \
-                 patch.object(sched, "_deliver_result", side_effect=fake_deliver), \
+                 patch("cron.delivery_queue.enqueue", side_effect=fake_enqueue), \
                  patch.object(sched, "create_execution", return_value={"id": "exec-pf"}), \
                  patch.object(sched, "claim_dispatch", return_value=True), \
                  patch.object(sched, "mark_execution_running"), \
@@ -413,4 +415,4 @@ class TestDeliveryPlatform:
 
         assert processed is True
         assert mock_agent_cls.called is True
-        assert delivered == [("ok", {Platform.SIGNAL: adapter}, loop, False)]
+        assert queued == [("exec-pf", "signal:group:abc=", "ok", False)]

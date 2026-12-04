@@ -30,7 +30,7 @@ from typing import Dict, Iterable, List, Optional, Set, Tuple
 logger = logging.getLogger(__name__)
 
 # Historical env prefixes that do not match a platform's config id. They SUPPLEMENT the canonical
-# ``<PLATFORM>_`` prefix (``WECOM_DM_POLICY`` and ``SMS_WEBHOOK_PORT`` are wecom / sms keys too).
+# ``<PLATFORM>_`` prefix (``SMS_WEBHOOK_PORT`` is an sms key too).
 _PLATFORM_ENV_PREFIX_ALIASES: dict[str, tuple[str, ...]] = {
     "email": ("EMAIL_",),
     "qqbot": ("QQ_",),
@@ -106,6 +106,56 @@ def _shared_with_tools(source_dir: Optional[Path] = None) -> dict[str, tuple[str
             if prefixes:
                 shared[entry.name] = prefixes
     return shared
+
+
+def is_root_inherited_channel_key(name: str) -> bool:
+    """Fork: True for an env key a named profile must NOT inherit from the shared root ``.env``.
+
+    The fork layers the root ``.env`` under every named profile so shared API keys reach each one
+    (``hermes_cli.env_loader.load_hermes_dotenv`` / ``agent.secret_scope.build_profile_secret_scope``).
+    A messaging-channel key is the exception: one bot token serves one gateway, and a profile that
+    inherited the default's token would connect (or be counted as connecting) the same bot twice —
+    the duplicate-credential guard upstream's multiplexer and ``gateway migrate`` enforce. A profile
+    that wants a channel names it in its own ``.env``, or routes through the default's bot.
+    Prefixes shared with tools (``TWILIO_``, ``EMAIL_``) are never inherited either: their credentials
+    alone switch the SMS/email adapter on, so an inherited set would start a second adapter on the
+    root's number or inbox. A profile that needs them for a tool names them in its own ``.env``.
+    Static and import-light (built-in platforms, platforms that left core, gateway-wide policy):
+    it runs inside every scope build, before plugins are discovered."""
+    if name in _GATEWAY_POLICY_KEYS:
+        return True
+    return name.startswith(_root_channel_prefixes())
+
+
+_ROOT_CHANNEL_PREFIXES: Optional[tuple[str, ...]] = None
+
+
+def _root_channel_prefixes() -> tuple[str, ...]:
+    """Channel env prefixes; cached only once every source loaded, so a transient import failure
+    can't pin a partial list that lets channel keys through for the life of the process."""
+    global _ROOT_CHANNEL_PREFIXES
+    if _ROOT_CHANNEL_PREFIXES is not None:
+        return _ROOT_CHANNEL_PREFIXES
+    prefixes: set[str] = set()
+    complete = True
+    try:
+        from gateway.config import Platform
+        for member in Platform.__members__.values():
+            if member.value != "local":
+                prefixes.update(platform_env_prefixes(member.value))
+    except Exception:
+        complete = False
+    try:
+        for feature in _left_core_platforms():
+            prefixes.update(platform_env_prefixes(feature.platform))
+            prefixes.update(feature.channel_env_prefixes or ())
+            prefixes.update(feature.enable_env or ())
+    except Exception:
+        complete = False
+    found = tuple(sorted(prefixes))
+    if complete:
+        _ROOT_CHANNEL_PREFIXES = found
+    return found
 
 
 def platform_ids(source_dir: Optional[Path] = None) -> list[str]:
@@ -205,6 +255,24 @@ def _policy_env_keys(source_dir: Optional[Path] = None) -> set[str]:
                 base = step.keywords["env_base"]
                 names.update({base, f"{base}_NAME", f"{base}_THREAD_ID"})
     return names
+
+
+def non_exclusive_platforms(home: Optional[Path], names: Iterable[str]) -> frozenset[str]:
+    """The *names* that declare ``credential_exclusive=False`` in ``home``'s plugin scope (ambient when
+    ``None``): every profile may hold that credential and the multiplexer never parks it. Resolves only
+    *names*, never the whole registry, so a check imports no unrelated adapter. A parked profile's
+    plugins are never discovered here (#123386), so it declares none."""
+    from hermes_cli.profiles import profile_is_parked
+    wanted = set(names)
+    if not wanted or (home is not None and profile_is_parked(home)):
+        return frozenset()
+    with _plugin_scope(home):
+        with contextlib.suppress(Exception):
+            from hermes_cli.plugins import discover_plugins
+            discover_plugins()  # idempotent per profile scope
+        from gateway.platform_registry import platform_registry
+        return frozenset(name for name in wanted
+                         if not getattr(platform_registry.get(name), "credential_exclusive", True))
 
 
 _CREDENTIAL_SUFFIXES = (
@@ -320,7 +388,7 @@ class ChannelKeyIndex:
         self._prefixes: list[tuple[str, str]] = sorted(
             ((prefix, pid) for pid in self.platforms
              for prefix in dict.fromkeys((*platform_env_prefixes(pid), *self.shared.get(pid, ())))),
-            key=lambda item: -len(item[0]),  # longest prefix wins: WECOM_CALLBACK_ before WECOM_
+            key=lambda item: -len(item[0]),  # longest prefix wins: a longer platform prefix before its shorter sibling
         )
 
     def platform_for(self, key: str) -> Optional[str]:
@@ -489,7 +557,9 @@ def clone_channels_refusal(source_dir: Path, source_label: str) -> Optional[str]
         normalize_profile_name(p) for p in served
     }:
         return None
-    platforms = channel_platforms_configured(source_dir)
+    configured = channel_platforms_configured(source_dir)
+    shareable = non_exclusive_platforms(source_dir, configured)
+    platforms = [p for p in configured if p not in shareable]
     if not platforms:
         return None
     return (
@@ -523,7 +593,9 @@ def _config_platform_tokens(config_path: Path) -> dict[str, str]:
 def shared_channel_credentials(profile_dir: Path, source_dir: Path) -> list[str]:
     """Platforms whose CONNECTING credential (bot token / app id / account) in ``profile_dir`` is
     byte-identical to ``source_dir``'s — the bots that will collide. Pure file reads: no secret
-    manager, no gateway config load, so ``hermes profile list`` can afford it per profile."""
+    manager, no gateway config load, so ``hermes profile list`` can afford it per profile. A platform
+    declaring ``credential_exclusive=False`` (a push relay key) never collides: the multiplexer runs
+    one adapter per profile with it, so it is not reported."""
     wanted = credential_env_keys()
     mine = _env_values(profile_dir / ".env", wanted)
     theirs = _env_values(source_dir / ".env", wanted)
@@ -531,7 +603,9 @@ def shared_channel_credentials(profile_dir: Path, source_dir: Path) -> list[str]
     mine_cfg = _config_platform_tokens(profile_dir / "config.yaml")
     theirs_cfg = _config_platform_tokens(source_dir / "config.yaml")
     shared.update(pid for pid, token in mine_cfg.items() if theirs_cfg.get(pid) == token)
-    return sorted(shared)
+    # Parked only when BOTH adapters claim the credential, so either profile's declaration clears it.
+    shareable = non_exclusive_platforms(profile_dir, shared) | non_exclusive_platforms(source_dir, shared)
+    return sorted(shared - shareable)
 
 
 def shared_credential_warning(profile: str, platforms: list[str], source: str = "default") -> str:

@@ -11,7 +11,6 @@ material is fingerprinted, never stored).
 
 from __future__ import annotations
 
-import hashlib
 import logging
 import os
 import shutil
@@ -23,8 +22,10 @@ from typing import Dict, List, Optional, Tuple
 from agent.secret_sources._cache import CachedFetch, SecretCache, fingerprint as _fingerprint
 from agent.secret_sources.base import (
     ErrorKind, FetchResult, SecretSource, classify_cli_error, coerce_float,
-    get_source_environment, is_valid_env_name,
+    build_minimal_provider_env, get_source_environment, is_valid_env_name, run_cli,
 )
+from agent.secret_sources.registry import overrides_existing
+from hermes_constants import is_launch_only_env_key
 
 logger = logging.getLogger(__name__)
 
@@ -97,56 +98,15 @@ def _validate_references(references: Optional[dict[str, str]]) -> tuple[dict[str
     return valid, warnings
 
 
-def _auth_fingerprint(
-    token_env: str,
-    *,
-    token_value: Optional[str] = None,
-    include_process_auth: bool = True,
-    auth_env: Optional[dict[str, str]] = None,
-) -> str:
-    """SHA-256 prefix over the auth material `op` would use.
-
-    Folds in the service-account token, ``OP_ACCOUNT``, the 1Password Connect
-    ``OP_CONNECT_HOST``/``OP_CONNECT_TOKEN``, and *all* ``OP_SESSION_*`` vars
-    (the names `op` actually exports for interactive sessions —
-    ``OP_SESSION_<account_shorthand>``).  Signing out and into a different
-    identity therefore changes the cache key, so a value cached under a
-    previous identity is never served under a new one.  Never logged or
-    displayed; the raw token never leaves this hash.
-    """
+def _auth_fingerprint(token_env: str) -> str:
+    """SHA-256 prefix over everything `op` would authenticate with (token, account,
+    Connect host/token, ``OP_SESSION_*``), so a new identity never sees old cached values."""
     source_env = get_source_environment()
-    resolved_token = (
-        source_env.get(token_env, "") if token_value is None else token_value
-    )
-    parts: list[str] = [
-        f"token={resolved_token}",
-        f"auth_mode={'process' if include_process_auth else 'isolated'}",
-    ]
-    if include_process_auth:
-        parts.append(f"account={source_env.get('OP_ACCOUNT', '')}")
-        parts.append(f"connect_host={source_env.get('OP_CONNECT_HOST', '')}")
-        parts.append(f"connect_token={source_env.get('OP_CONNECT_TOKEN', '')}")
-        # The auth PATH vars select WHICH on-disk 1Password config/session `op`
-        # reads. Two process owners differing only by HOME must not collide on
-        # one cache key, or a value cached under one identity is served under
-        # the other.
-        for key in (
-            "HOME",
-            "USERPROFILE",
-            "APPDATA",
-            "LOCALAPPDATA",
-            "XDG_CONFIG_HOME",
-            "XDG_RUNTIME_DIR",
-        ):
-            parts.append(f"{key}={source_env.get(key, '')}")
-        for key in sorted(source_env):
-            if key.startswith("OP_SESSION_"):
-                parts.append(f"{key}={source_env[key]}")
-    if auth_env:
-        for key in sorted(auth_env):
-            parts.append(f"profile:{key}={auth_env[key]}")
-    material = "\n".join(parts)
-    return hashlib.sha256(material.encode("utf-8")).hexdigest()[:16]
+    parts: list[str] = [f"{label}={source_env.get(var, '')}" for label, var in (
+        ("token", token_env), ("account", "OP_ACCOUNT"),
+        ("connect_host", "OP_CONNECT_HOST"), ("connect_token", "OP_CONNECT_TOKEN"))]
+    parts += [f"{key}={source_env[key]}" for key in sorted(source_env) if key.startswith("OP_SESSION_")]
+    return _fingerprint("\n".join(parts))
 
 
 def _refs_fingerprint(references: dict[str, str]) -> str:
@@ -164,138 +124,46 @@ def find_op(binary_path: str = "") -> Optional[Path]:
 
 def _scrub(text: str) -> str:
     """Full ECMA-48 ANSI strip (so a control sequence can't hide text after a redaction marker) + trim."""
-    from tools.ansi_strip import strip_ansi
+    from utils.text import strip_ansi
 
     return strip_ansi(text).replace("\x1b", "").strip()
 
 
-def _op_child_env(
-    token_value: str,
-    *,
-    include_process_auth: bool = True,
-    auth_env: Optional[dict[str, str]] = None,
-    isolated_home: Optional[Path] = None,
-) -> dict[str, str]:
-    """Build a minimal allowlisted environment for the ``op`` child process."""
+def _op_child_env(token_value: str) -> dict[str, str]:
+    # Shared base keeps proxy / CA-bundle vars so op works behind a corporate proxy.
     source_env = get_source_environment()
-    env: dict[str, str] = {}
-    auth_path_vars = {
-        "HOME",
-        "USERPROFILE",
-        "APPDATA",
-        "LOCALAPPDATA",
-        "XDG_CONFIG_HOME",
-        "XDG_RUNTIME_DIR",
-    }
-    for key in _OP_ENV_ALLOWLIST:
-        # A named multiplexed profile (include_process_auth=False) must not
-        # inherit the process owner's 1Password identity: neither OP_* vars nor
-        # the auth PATH vars that point `op` at a desktop/session config dir.
-        if not include_process_auth and (
-            key.startswith("OP_") or key in auth_path_vars
-        ):
-            continue
-        val = source_env.get(key)
-        if val is not None:
-            env[key] = val
-    # Desktop / interactive session credentials belong to the process profile.
-    # A named multiplexed profile must not inherit them.
-    if include_process_auth:
-        for key, val in source_env.items():
-            if key.startswith("OP_SESSION_"):
-                env[key] = val
-    if isolated_home is not None:
-        isolated = Path(isolated_home)
-        env["HOME"] = str(isolated)
-        env["USERPROFILE"] = str(isolated)
-        env["XDG_CONFIG_HOME"] = str(isolated / ".config")
-        env["APPDATA"] = str(isolated / "AppData" / "Roaming")
-        env["LOCALAPPDATA"] = str(isolated / "AppData" / "Local")
-    if auth_env:
-        for key, val in auth_env.items():
-            if key in _OP_ENV_ALLOWLIST or key.startswith("OP_SESSION_"):
-                env[key] = val
-    # `op` reads OP_SERVICE_ACCOUNT_TOKEN regardless of which env var the user
-    # configured Hermes to source it from, so normalize to that name here.
+    extra = {k: v for k, v in source_env.items() if k.startswith("OP_SESSION_")}
     if token_value:
-        env["OP_SERVICE_ACCOUNT_TOKEN"] = token_value
-    env["NO_COLOR"] = "1"
-    return env
+        extra["OP_SERVICE_ACCOUNT_TOKEN"] = token_value
+    return build_minimal_provider_env(source_env, allow_env=_OP_ENV_ALLOWLIST, extra_env=extra)
 
 
-def _run_op_read(
-    op: Path,
-    reference: str,
-    *,
-    account: str = "",
-    token_value: str = "",
-    include_process_auth: bool = True,
-    auth_env: Optional[dict[str, str]] = None,
-    isolated_home: Optional[Path] = None,
-) -> str:
-    """Resolve a single ``op://`` reference to its value.
-
-    Raises :class:`RuntimeError` on any failure — including a ``returncode 0``
-    with empty output, which would otherwise silently clobber a good
-    ``.env``/shell credential with ``""``.
-    """
+def _run_op_read(op: Path, reference: str, *, account: str = "", token_value: str = "") -> str:
+    """Resolve one ``op://`` reference; raises ``RuntimeError`` on any failure, including
+    an exit-0 empty value (applying it would clobber a good credential with ``""``)."""
     cmd: list[str] = [str(op), "read"]
     if account:
         cmd += ["--account", account]
-    # `--` terminates option parsing so a reference can never be mis-parsed as
-    # an `op` flag even if validation is ever loosened.
-    cmd += ["--", reference]
+    cmd += ["--", reference]  # `--` so a reference can never parse as an op flag
 
-    try:
-        proc = subprocess.run(
-            cmd,
-            env=_op_child_env(
-                token_value,
-                include_process_auth=include_process_auth,
-                auth_env=auth_env,
-                isolated_home=isolated_home,
-            ),
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=_OP_RUN_TIMEOUT,
-            check=False,
-        )
-    except subprocess.TimeoutExpired as exc:
-        raise RuntimeError(
-            f"op read timed out after {_OP_RUN_TIMEOUT}s for {reference!r}"
-        ) from exc
-    except OSError as exc:
-        raise RuntimeError(f"failed to invoke op: {exc}") from exc
+    proc = run_cli(cmd, env=_op_child_env(token_value), timeout=_OP_RUN_TIMEOUT, label="op",
+                   timeout_message=f"op read timed out after {_OP_RUN_TIMEOUT}s for {reference!r}", stdin=None)
 
     if proc.returncode != 0:
         err = _scrub(proc.stderr or "")[:200]
         if err:
             raise RuntimeError(f"op read failed for {reference!r}: {err}")
-        raise RuntimeError(
-            f"op read exited {proc.returncode} for {reference!r}"
-        )
+        raise RuntimeError(f"op read exited {proc.returncode} for {reference!r}")
 
-    # `op` appends a trailing newline; strip only that so a value with
-    # intentional internal/edge spaces survives.  But a value that is empty or
-    # whitespace-only is treated as empty: applying it would silently clobber a
-    # good .env/shell credential with effectively nothing.
+    # Strip only op's trailing newline so intentional edge spaces survive.
     value = (proc.stdout or "").rstrip("\r\n")
     if not value.strip():
         raise RuntimeError(f"op read returned an empty value for {reference!r}")
     return value
 
 
-# ---------------------------------------------------------------------------
-# Fetch
-# ---------------------------------------------------------------------------
-
-
 def fetch_onepassword_secrets(
     *, references: dict[str, str], account: str = "", token_env: str = _DEFAULT_TOKEN_ENV,
-    token_value: Optional[str] = None, include_process_auth: bool = True,
-    auth_env: Optional[dict[str, str]] = None,
     binary: Optional[Path] = None, binary_path: str = "", use_cache: bool = True,
     cache_ttl_seconds: float = 300, home_path: Optional[Path] = None,
 ) -> tuple[dict[str, str], list[str]]:
@@ -309,16 +177,8 @@ def fetch_onepassword_secrets(
     if not valid:
         return {}, warnings
 
-    resolved_token = (
-        get_source_environment().get(token_env, "")
-        if token_value is None else token_value
-    ).strip()
-    cache_key: _CacheKey = (_auth_fingerprint(
-        token_env,
-        token_value=resolved_token,
-        include_process_auth=include_process_auth,
-        auth_env=auth_env,
-    ), account or "",
+    token_value = get_source_environment().get(token_env, "").strip()
+    cache_key: _CacheKey = (_auth_fingerprint(token_env), account or "",
                             str(home_path) if home_path is not None else "", _refs_fingerprint(valid))
 
     if use_cache:
@@ -336,15 +196,7 @@ def fetch_onepassword_secrets(
     read_errors = 0
     for name in sorted(valid):
         try:
-            secrets[name] = _run_op_read(
-                op,
-                valid[name],
-                account=account,
-                token_value=resolved_token,
-                include_process_auth=include_process_auth,
-                auth_env=auth_env,
-                isolated_home=home_path if not include_process_auth else None,
-            )
+            secrets[name] = _run_op_read(op, valid[name], account=account, token_value=token_value)
         except RuntimeError as exc:
             warnings.append(str(exc))
             read_errors += 1
@@ -363,14 +215,28 @@ def _missing_binary_error(binary_path: str) -> str:
             "(https://developer.1password.com/docs/cli/get-started/) or set secrets.onepassword.binary_path.")
 
 
+def skip_reason(name: str, *, token_env: str, override_existing: bool, preserve: frozenset) -> str:
+    """Why ``name`` is never applied, decided before any ``op`` call; ``""`` when it would be.
+    The one guard ``sync --apply`` and the ``sync`` dry-run share, so both fetch the same refs."""
+    if name == token_env:
+        return "token var"
+    if is_launch_only_env_key(name):
+        return "launch-only"
+    if os.environ.get(name) and not overrides_existing(name, override_existing, preserve):
+        return "already set"
+    return ""
+
+
 def apply_onepassword_secrets(
     *, enabled: bool, env: Optional[dict[str, str]] = None, account: str = "",
     service_account_token_env: str = _DEFAULT_TOKEN_ENV, binary_path: str = "",
     override_existing: bool = True, cache_ttl_seconds: float = 300, home_path: Optional[Path] = None,
+    preserve: frozenset = frozenset(),
 ) -> FetchResult:
     """Resolve configured ``op://`` references and set them on ``os.environ``
     (``hermes secrets onepassword sync --apply``). Never raises. Refs already
-    satisfied by the env (when ``override_existing`` is false) and the token var
+    satisfied by the env (``override_existing`` false, or the name in ``preserve``,
+    ``secrets.preserve_existing``) and the token var
     are skipped *before* fetching, so ``op`` never runs for a discarded value."""
     result = FetchResult()
     if not enabled:
@@ -380,8 +246,8 @@ def apply_onepassword_secrets(
     result.warnings.extend(warnings)
 
     def _guarded(name: str) -> bool:
-        """True when ``name`` must not be applied (token var or env already set)."""
-        return name == service_account_token_env or (not override_existing and bool(os.environ.get(name)))
+        return bool(skip_reason(name, token_env=service_account_token_env,
+                                override_existing=override_existing, preserve=preserve))
 
     result.skipped.extend(n for n in valid if _guarded(n))
     refs_to_fetch = {n: ref for n, ref in valid.items() if not _guarded(n)}
@@ -445,12 +311,7 @@ class OnePasswordSource(SecretSource):
             "override_existing": {"description": "Resolved values overwrite .env/shell values", "default": True},
         }
 
-    def fetch(
-        self,
-        cfg: dict,
-        home_path: Path,
-        environ: Optional[dict[str, str]] = None,
-    ) -> FetchResult:
+    def fetch(self, cfg: dict, home_path: Path) -> FetchResult:
         cfg = cfg if isinstance(cfg, dict) else {}
         result = FetchResult()
 
@@ -470,18 +331,8 @@ class OnePasswordSource(SecretSource):
             return result.fail(_missing_binary_error(binary_path), ErrorKind.BINARY_MISSING)
 
         try:
-            scoped_auth = None
-            if environ is not None:
-                scoped_auth = {
-                    key: value for key, value in environ.items()
-                    if key in {"OP_ACCOUNT", "OP_CONNECT_HOST", "OP_CONNECT_TOKEN"}
-                    or key.startswith("OP_SESSION_")
-                }
             secrets, fetch_warnings = fetch_onepassword_secrets(
                 references=valid, account=str(cfg.get("account") or ""), token_env=self.token_env(cfg),
-                token_value=(environ or {}).get(self.token_env(cfg)) if environ is not None else None,
-                include_process_auth=environ is None,
-                auth_env=scoped_auth,
                 binary=binary, cache_ttl_seconds=coerce_float(cfg.get("cache_ttl_seconds", 300), 300.0),
                 home_path=home_path)
         except RuntimeError as exc:

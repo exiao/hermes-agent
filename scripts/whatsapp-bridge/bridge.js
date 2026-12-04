@@ -19,34 +19,34 @@
  *   node bridge.js --port 3000 --session ~/.hermes/whatsapp/session
  */
 
-import { makeWASocket, DisconnectReason, downloadMediaMessage, getAggregateVotesInPollMessage, decryptPollVote, getKeyAuthor, jidNormalizedUser } from '@whiskeysockets/baileys';
+import { makeWASocket, useMultiFileAuthState, DisconnectReason, DEFAULT_CONNECTION_CONFIG, fetchLatestBaileysVersion, fetchLatestWaWebVersion, downloadMediaMessage, getAggregateVotesInPollMessage, decryptPollVote, getKeyAuthor, jidNormalizedUser } from '@whiskeysockets/baileys';
 import express from 'express';
-import { useSqliteAuthState } from './auth_state.js';
 import { Boom } from '@hapi/boom';
 import pino from 'pino';
 import path from 'path';
-import { mkdirSync, readFileSync, existsSync, unlinkSync } from 'fs';
+import { mkdirSync, readFileSync, existsSync, readdirSync, unlinkSync } from 'fs';
 import { fileURLToPath } from 'url';
 import { randomBytes, createHash } from 'crypto';
 import { execFileSync } from 'child_process';
 import { tmpdir } from 'os';
 import qrcode from 'qrcode-terminal';
+import { createInterface } from 'node:readline/promises';
+import { attachPasskeyFlow, loadPasskeySigner } from './passkey_socket.js';
 import { matchesAllowedSender, matchesAllowedUser, matchesInboundWhatsAppGroup, parseAllowedUsers } from './allowlist.js';
 import { createOutboundIdTracker } from './outbound_ids.js';
-import { createDeliveryReceiptTracker } from './delivery_receipts.js';
 import { classifyOwnerMessageGate } from './owner_message_gate.js';
-import { createAntiban } from './antiban.js';
+import { bridgeAuthProof, createBridgeAuthMiddleware } from './bridge_auth.js';
 import {
   addMentions,
   buildPollPayload,
+  createCloseBackoff,
   createReconnectScheduler,
+  createVersionSelector,
   installConsoleStamps,
+  pairCloseFailure,
   buildLocationPayload,
   buildTextSendPayload,
   createBoundedMessageStore,
-  createExpiringCache,
-  createGenerationTracker,
-  createInFlightLookup,
   createQuotedMediaCache,
   deliveryStatusEvent,
   extractBridgeEvent,
@@ -55,10 +55,9 @@ import {
   inferMediaType,
   mediaPayloadForFile,
   normalizeWhatsAppId,
+  parseWaVersionOverride,
   pollCreationMessageFromPayload,
   pollUpdateForAggregation,
-  raceWithTimeout,
-  reconnectPlan,
   writeJsonLine,
 } from './bridge_helpers.js';
 
@@ -120,13 +119,43 @@ const AUDIO_CACHE_DIR = process.env.HERMES_AUDIO_CACHE_DIR
 // keeps serving the old behavior forever).
 let SCRIPT_HASH = '';
 try {
-  SCRIPT_HASH = createHash('sha256')
-    .update(readFileSync(fileURLToPath(import.meta.url)))
-    .digest('hex')
-    .slice(0, 16);
+  // bridge_auth.js is in the hash: an adapter must never adopt a bridge whose auth code is stale.
+  const entryPath = fileURLToPath(import.meta.url);
+  const digest = createHash('sha256');
+  for (const sourcePath of [entryPath, path.join(path.dirname(entryPath), 'bridge_auth.js')]) {
+    digest.update(path.basename(sourcePath));
+    digest.update('\0');
+    digest.update(readFileSync(sourcePath));
+    digest.update('\0');
+  }
+  SCRIPT_HASH = digest.digest('hex').slice(0, 16);
 } catch {}
 const PAIR_ONLY = args.includes('--pair-only');
+// Exit status the gateway adapter reads as a non-retryable "pair with a passkey first" (PASSKEY_REQUIRED_EXIT in adapter.py).
+const PASSKEY_REQUIRED_EXIT = 78;
 const PAIR_JSON = args.includes('--pair-json');
+const PASSKEY_BROWSER = getArg('passkey-browser', '');
+let WA_VERSION_OVERRIDE = null;
+try {
+  WA_VERSION_OVERRIDE = parseWaVersionOverride(process.env.WHATSAPP_WEB_VERSION);
+} catch (error) {
+  emitPairEvent({ event: 'error', error: error.message });
+  if (!PAIR_JSON) console.error(error.message);
+  process.exit(1);
+}
+let passkeySigner;
+try {
+  passkeySigner = await loadPasskeySigner(PASSKEY_BROWSER, {
+    pairOnly: PAIR_ONLY, pairJson: PAIR_JSON, isTTY: process.stdin.isTTY,
+  });
+} catch (error) {
+  console.error(error.message);
+  process.exit(1);
+}
+// Per-session secret the adapter spawned us with. Loopback binding does not identify the caller:
+// any local process can POST /send on this port, so every API route demands this bearer and
+// /auth-proof lets the adapter verify a listener knows the secret before handing it over.
+const BRIDGE_TOKEN = process.env.HERMES_WHATSAPP_BRIDGE_TOKEN || '';
 const WHATSAPP_MODE = getArg('mode', process.env.WHATSAPP_MODE || 'self-chat'); // "bot" or "self-chat"
 const WHATSAPP_DM_POLICY = String(process.env.WHATSAPP_DM_POLICY || 'open').trim().toLowerCase();
 const WHATSAPP_GROUP_POLICY = String(process.env.WHATSAPP_GROUP_POLICY || 'pairing').trim().toLowerCase();
@@ -146,100 +175,12 @@ const CHUNK_DELAY_MS = parseInt(process.env.WHATSAPP_CHUNK_DELAY_MS || '300', 10
 // fires. Fail fast instead so the gateway can surface a real error and retry.
 const SEND_TIMEOUT_MS = parseInt(process.env.WHATSAPP_SEND_TIMEOUT_MS || '60000', 10);
 
-// --- Group metadata cache -------------------------------------------------
-// Baileys resolves a group's participant list (sock.groupMetadata) on EVERY
-// send to a @g.us JID unless a cache is supplied. Each of those is a network
-// round-trip to WhatsApp; a burst of group sends (broadcast fan-out, or the
-// bot replying across several groups) fires many groupMetadata queries in a
-// short window and trips WhatsApp's `rate-overlimit`, which is a fast path to
-// getting an unofficial linked-device session flagged/banned. Supplying a
-// `cachedGroupMetadata` function to makeWASocket lets Baileys reuse a recent
-// snapshot instead of re-querying per send. We cache per JID with a TTL and
-// invalidate on group-participants/update events so membership changes are
-// still picked up. TTL default 5min; tune via WHATSAPP_GROUP_META_TTL_MS.
-const GROUP_META_TTL_MS = parseInt(process.env.WHATSAPP_GROUP_META_TTL_MS || '300000', 10);
-const _groupMetaCache = createExpiringCache(); // jid -> metadata
-const _groupMetaGenerations = createGenerationTracker();
-const _groupMetaInFlight = createInFlightLookup();
-
-function getCachedGroupMetadata(jid) {
-  return _groupMetaCache.get(jid);
-}
-
-function setCachedGroupMetadata(jid, metadata) {
-  if (!jid || !metadata) return;
-  _groupMetaCache.set(jid, metadata, GROUP_META_TTL_MS);
-}
-
-function invalidateGroupMetadata(jid) {
-  if (!jid) return;
-  _groupMetaGenerations.invalidate(jid);
-  _groupMetaCache.delete(jid);
-  _groupMetaInFlight.clear(jid);
-}
-
-// Fetch group metadata through the cache: return a fresh snapshot when hot,
-// otherwise query the socket once and memoize it. Passed to makeWASocket as
-// `cachedGroupMetadata` so Baileys' own send path reuses it too.
-//
-// The uncached fetch is bounded by GROUP_META_TIMEOUT_MS: sock.groupMetadata()
-// is a network round-trip that can stall precisely under the rate-limit /
-// degraded-connection conditions this cache exists to relieve. Because the
-// send path awaits this while holding the serialized send queue, an unbounded
-// stall here would wedge the queue and block ALL later sends, including DMs.
-// On timeout we return undefined (cache miss), invalidate the stale lookup, and
-// let the next call start a fresh warm fetch.  The old request cannot be
-// cancelled, so its generation must also be retired before it can settle.
-const GROUP_META_TIMEOUT_MS = parseInt(process.env.WHATSAPP_GROUP_META_TIMEOUT_MS || '10000', 10);
-
-async function resolveGroupMetadata(jid) {
-  const cached = getCachedGroupMetadata(jid);
-  if (cached) return cached;
-  if (!sock) return undefined;
-  const socket = sock;
-  const token = _groupMetaGenerations.token(jid);
-  const metadataPromise = _groupMetaInFlight.getOrCreate(jid, async () => {
-    const metadata = await socket.groupMetadata(jid);
-    if (metadata && _groupMetaGenerations.isCurrent(jid, token)) {
-      setCachedGroupMetadata(jid, metadata);
-    }
-    return metadata;
-  });
-  return raceWithTimeout(metadataPromise, GROUP_META_TIMEOUT_MS, () => {
-    _groupMetaGenerations.invalidate(jid);
-    _groupMetaCache.delete(jid);
-    _groupMetaInFlight.clear(jid);
-  });
-}
-
-// Extra spacing applied AFTER a send whose target is a group JID. Group sends
-// are the WhatsApp-ban-sensitive path (see cache note above); pacing them more
-// conservatively than 1:1 DMs keeps burst rate under WhatsApp's threshold.
-// Default 1s; tune via WHATSAPP_GROUP_SEND_DELAY_MS. DMs are unaffected.
-//
-// Clamped to GROUP_SEND_DELAY_MAX_MS (25s). The pacing delay is served while a
-// later send waits in the serialized queue, and the Python adapter's poll and
-// location callers abandon their HTTP request after 30s. Left unbounded, a
-// misconfigured delay >30s would make a group poll/location queued behind
-// another group send deterministically time out at the adapter. Cap below that
-// budget so pacing can never starve a legitimate send.
-const GROUP_SEND_DELAY_MAX_MS = 25000;
-const GROUP_SEND_DELAY_MS = Math.min(
-  Math.max(parseInt(process.env.WHATSAPP_GROUP_SEND_DELAY_MS || '1000', 10) || 0, 0),
-  GROUP_SEND_DELAY_MAX_MS,
-);
-
-function isGroupJid(chatId) {
-  return typeof chatId === 'string' && chatId.endsWith('@g.us');
-}
-
 // --- Send queue: serialise all sock.sendMessage() calls across concurrent
 //     HTTP handlers so a single Baileys socket never has overlapping sends.
 //     Overlapping sends are the root cause of cross-chat contamination
 //     (#33360) — the WhatsApp protocol-level routing can misdeliver when
 //     two sendMessage() Promises race on the same socket. ---
 let _sendQueue = Promise.resolve();
-let _nextGroupSendAt = 0;
 
 function enqueueSend(fn) {
   const task = _sendQueue.then(() => fn(), () => fn());
@@ -251,60 +192,18 @@ function sleep(ms) {
   return new Promise(resolve => setTimeout(resolve, ms));
 }
 
-// Anti-ban middleware. DEFAULT ON (WHATSAPP_ANTIBAN=0 disables). Two profiles:
-//   - reply (broadcast:false): light typing + small jitter, NO rate cap. Runs
-//     OUTSIDE this queue (in the /send handler) so concurrent conversations
-//     pace in parallel and stay real-time.
-//   - broadcast (broadcast:true): heavy jitter + typing + rate caps. Runs
-//     INSIDE the queue below so typing never overlaps and the rate window
-//     stays accurate.
-const antiban = createAntiban();
-
-function sendWithTimeout(chatId, payload, options = {}, timeoutMs = SEND_TIMEOUT_MS, antibanOpts = {}) {
-  const group = isGroupJid(chatId);
-  return enqueueSend(async () => {
-    if (group) {
-      const delay = _nextGroupSendAt - Date.now();
-      if (delay > 0) await sleep(delay);
-    }
-    // Warm the group-metadata cache BEFORE the send so Baileys' internal
-    // `cachedGroupMetadata` hook gets a hit and skips its own network fetch.
-    // resolveGroupMetadata does at most one query per TTL window per group and
-    // is best-effort: a failure here must not block the actual send (the send
-    // path will surface the real error).
-    if (group) {
-      try { await resolveGroupMetadata(chatId); } catch { /* non-fatal */ }
-    }
-    // BROADCAST pacing runs inside the serialised queue so typing never
-    // overlaps across chats and the global rate window stays accurate. Reply
-    // pacing is NOT done here — it runs outside the queue in the /send handler
-    // so real-time conversations don't block each other.
-    if (antiban.enabled && antibanOpts.broadcast) {
-      try { await antiban.beforeSend({ chatId, sock, ...antibanOpts }); } catch { /* non-fatal */ }
-    }
-    let timer;
-    const timeoutPromise = new Promise((_, reject) => {
-      timer = setTimeout(
-        () => reject(new Error(`sendMessage timed out after ${timeoutMs / 1000}s`)),
-        timeoutMs,
-      );
-    });
-    try {
-      const sending = sock.sendMessage(chatId, payload, options).then(sent => {
-        // Keep actual payloads even when acceptance arrives after our HTTP timeout.
-        rememberSentMessage(sent, payload);
-        return sent;
-      });
-      return await Promise.race([sending, timeoutPromise]);
-    } finally {
-      clearTimeout(timer);
-      // Keep the cooldown for the next group send, not the whole queue: a
-      // direct message behind this task must not inherit group-only pacing.
-      if (group && GROUP_SEND_DELAY_MS > 0) {
-        _nextGroupSendAt = Date.now() + GROUP_SEND_DELAY_MS;
-      }
-    }
+function sendWithTimeout(chatId, payload, options = {}, timeoutMs = SEND_TIMEOUT_MS) {
+  let timer;
+  const timeoutPromise = new Promise((_, reject) => {
+    timer = setTimeout(
+      () => reject(new Error(`sendMessage timed out after ${timeoutMs / 1000}s`)),
+      timeoutMs,
+    );
   });
+  return enqueueSend(() =>
+    Promise.race([sock.sendMessage(chatId, payload, options), timeoutPromise])
+      .finally(() => clearTimeout(timer))
+  );
 }
 
 function formatOutgoingMessage(message) {
@@ -352,7 +251,6 @@ function rememberSentMessage(sent, payload) {
 
 function trackSentMessageId(sent) {
   rememberSentId(sent?.key?.id);
-  deliveryReceipts.register(sent);
 }
 
 function redactWhatsAppId(value) {
@@ -374,7 +272,21 @@ function emitDebugEvent(payload) {
 
 mkdirSync(SESSION_DIR, { recursive: true });
 
-let authStore;
+// Build LID → phone reverse map from session files (lid-mapping-{phone}.json)
+function buildLidMap() {
+  const map = {};
+  try {
+    for (const f of readdirSync(SESSION_DIR)) {
+      const m = f.match(/^lid-mapping-(\d+)\.json$/);
+      if (!m) continue;
+      const phone = m[1];
+      const lid = JSON.parse(readFileSync(path.join(SESSION_DIR, f), 'utf8'));
+      if (lid) map[String(lid)] = phone;
+    }
+  } catch {}
+  return map;
+}
+let lidToPhone = buildLidMap();
 
 const logger = pino({ level: 'warn' });
 
@@ -392,7 +304,6 @@ const MAX_QUEUE_SIZE = 100;
 const recentlySentIds = createOutboundIdTracker(512);
 const recentlyProcessedPollUpdates = createOutboundIdTracker(512);
 const messageStore = createBoundedMessageStore(512);
-const deliveryReceipts = createDeliveryReceiptTracker();
 // Bounded cache of already-downloaded inbound media, so a later reply to an
 // uncaptioned photo/video/document/voice note can still surface the original
 // file — see createQuotedMediaCache's doc comment in bridge_helpers.js.
@@ -516,9 +427,6 @@ function enqueueDeliveryStatus(args) {
 
 let sock = null;
 let connectionState = 'disconnected';
-let reconnectAttempts = 0;
-let handshakeFailures = 0;
-const RECONNECT_GIVEUP_AFTER = 10;         // after this many straight failures, back off hard
 
 function emitPairEvent(event) {
   if (!PAIR_JSON) return;
@@ -528,63 +436,76 @@ function emitPairEvent(event) {
 }
 
 const scheduleReconnect = createReconnectScheduler(() => startSocket());
+const selectWAVersion = createVersionSelector({
+  override: WA_VERSION_OVERRIDE,
+  fetchers: [fetchLatestBaileysVersion, fetchLatestWaWebVersion],
+  fallback: DEFAULT_CONNECTION_CONFIG.version,
+});
+const closeBackoff = createCloseBackoff();
+// What the current socket presented, for close messages and /health.
+let waVersion = { version: null, source: 'not connected yet' };
+let versionRefusals = 0;
+const describeWaVersion = () => `WhatsApp Web ${waVersion.version ? waVersion.version.join('.') : 'unknown'} (${waVersion.source})`;
+
+async function confirmPasskeyCode(code, signal) {
+  const terminal = createInterface({ input: process.stdin, output: process.stdout });
+  try {
+    const answer = await terminal.question(`Does the code ${code} match your phone? [y/N] `, { signal });
+    if (answer.trim().toLowerCase() !== 'y') throw new Error('Owner declined passkey confirmation');
+  } finally {
+    terminal.close();
+  }
+}
 
 async function startSocket() {
-  authStore ||= await useSqliteAuthState(SESSION_DIR);
-  const { state, saveCreds } = authStore;
+  const { state, saveCreds } = await useMultiFileAuthState(SESSION_DIR);
+  waVersion = await selectWAVersion();
+  const { version } = waVersion;
+  if (!PAIR_JSON) console.log(`Connecting with ${describeWaVersion()}.`);
 
-  // Socket event subscriptions do not observe membership changes during a
-  // disconnect, so snapshots tied to the previous socket must not survive a
-  // reconnect.
-  _groupMetaGenerations.clear();
-  _groupMetaCache.clear();
-  _groupMetaInFlight.clear();
   sock = makeWASocket({
+    ...(version ? { version } : {}),
     auth: state,
     logger,
     printQRInTerminal: false,
     browser: ['Hermes Agent', 'Chrome', '120.0'],
     syncFullHistory: false,
     markOnlineOnConnect: false,
-    // Reuse a cached group participant snapshot instead of re-querying
-    // sock.groupMetadata on every group send. Prevents groupMetadata bursts
-    // from tripping WhatsApp's rate-overlimit (ban vector). See cache note above.
-    cachedGroupMetadata: async (jid) => getCachedGroupMetadata(jid) || _groupMetaInFlight.get(jid),
-    // A missing cache entry is a genuine miss, never an empty replacement.
-    getMessage: async (key) => messageStore.getMessage(key),
+    // Required for Baileys 7.x: without this, incoming messages that need
+    // E2EE session re-establishment are silently dropped (msg.message === null)
+    getMessage: async (key) => {
+      // We don't maintain a message store, so return a placeholder.
+      // This is enough for Baileys to complete the retry handshake.
+      return { conversation: '' };
+    },
   });
 
-  sock.ev.on('creds.update', () => {
-    try { saveCreds(); }
-    catch { logger.fatal('WhatsApp credential persistence failed; stopping bridge'); process.exit(1); }
-  });
+  sock.ev.on('creds.update', () => { saveCreds(); lidToPhone = buildLidMap(); });
 
-  // Keep the group-metadata cache correct across membership changes. A stale
-  // participant snapshot could misroute a group send, so drop the cached entry
-  // whenever WhatsApp reports the group changed; the next send re-warms it with
-  // a single fresh query. `groups.update` carries partial group objects with an
-  // `id`; `group-participants.update` carries the affected group `id`.
-  sock.ev.on('groups.update', (updates) => {
-    for (const g of updates || []) {
-      if (g && g.id) invalidateGroupMetadata(g.id);
-    }
-  });
-  sock.ev.on('group-participants.update', (update) => {
-    if (update && update.id) invalidateGroupMetadata(update.id);
-  });
-
+  attachPasskeyFlow(sock, { logger, signAssertion: passkeySigner, confirmCode: confirmPasskeyCode });
   sock.ev.on('connection.update', (update) => {
-    const { connection, lastDisconnect, qr, reachoutTimeLock } = update;
-    // Passive server event only: no polling, alerts, or diagnostic sends.
-    if (reachoutTimeLock) {
-      console.log(JSON.stringify({
-        ts: Date.now(),
-        event: 'account_restriction',
-        isActive: reachoutTimeLock.isActive === true,
-        enforcementType: reachoutTimeLock.enforcementType,
-        timeEnforcementEnds: reachoutTimeLock.timeEnforcementEnds,
-      }));
+    if (update.passkeyRequired && passkeySigner) {
+      if (!PAIR_JSON) console.log('Complete passkey verification in the browser window.');
+    } else if (update.passkeyRequired && !PAIR_ONLY && (connectionState === 'connected' || state.creds.me?.id)) {
+      // A paired gateway session keeps running, whether open or still logging in after a reconnect (rc13
+      // acked and ignored this request before passkey support): exiting with PASSKEY_REQUIRED_EXIT would
+      // park a working gateway as non-retryable. Pair-only still fails so setup never reports a pairing
+      // the server questioned.
+      console.warn('WhatsApp sent a passkey request to an already connected session; ignoring it.');
+    } else if (update.passkeyRequired) {
+      // The dashboard's pairing watcher only understands error events; no signer is ever loaded there.
+      emitPairEvent({ event: 'error', error: 'passkey_required' });
+      console.error('WhatsApp requires passkey verification. Pair with --passkey-browser and a local Chrome/Edge executable.');
+      process.exit(PAIR_ONLY ? 1 : PASSKEY_REQUIRED_EXIT);
     }
+    if (update.passkeyError) {
+      // Name and message only: the cause (missing browser, cancelled prompt, declined code, failed query)
+      // is what the user needs; assertion and credential bytes never reach the error text.
+      const { name, message } = update.passkeyError;
+      console.error(`WhatsApp passkey verification failed: ${name || 'Error'}: ${message || 'unknown error'}`);
+      process.exit(1);
+    }
+    const { connection, lastDisconnect, qr } = update;
 
     if (qr) {
       if (PAIR_JSON) {
@@ -601,46 +522,44 @@ async function startSocket() {
       const reason = new Boom(lastDisconnect?.error)?.output?.statusCode;
       connectionState = 'disconnected';
 
-      if (reason === DisconnectReason.forbidden) {
-        // Keep HTTP health available, but do not hammer rejected credentials.
-        emitPairEvent({ event: 'error', error: 'forbidden', reason });
-        console.error('❌ WhatsApp rejected this session (403). Automatic reconnect stopped; check the account and relink manually.');
-        if (PAIR_ONLY) process.exit(1);
-      } else if (reason === DisconnectReason.loggedOut) {
+      if (reason === DisconnectReason.loggedOut) {
         emitPairEvent({ event: 'error', error: 'logged_out', reason });
         if (!PAIR_JSON) {
           console.log('❌ Logged out. Delete session and restart to re-authenticate.');
         }
         process.exit(1);
+      } else if (PAIR_ONLY && pairCloseFailure(reason)) {
+        const error = `${pairCloseFailure(reason, lastDisconnect?.error?.message)} Tried ${describeWaVersion()}.`;
+        emitPairEvent({ event: 'error', error, reason });
+        if (!PAIR_JSON) console.log(`❌ ${error}`);
+        process.exit(1);
       } else {
-        // 515 = restart requested (common after pairing) - legit and fast.
-        // Everything else uses capped exponential backoff + jitter so a persistent
-        // failure (e.g. 405 from a rejected handshake) does not hammer
-        // WhatsApp's servers and risk the account being flagged as abusive.
+        // 515 = restart requested (common after pairing). Always reconnect.
         emitPairEvent({ event: 'disconnected', reason });
-        const plan = reconnectPlan({ reason, reconnectAttempts, handshakeFailures });
-        reconnectAttempts = plan.reconnectAttempts;
-        handshakeFailures = plan.handshakeFailures;
-        const { delay } = plan;
-        if (reason === 515) {
-          if (!PAIR_JSON) console.log('↻ WhatsApp requested restart (code 515). Reconnecting...');
-        } else {
-          if (handshakeFailures > RECONNECT_GIVEUP_AFTER) {
-            // Persistent failure: after 10 straight attempts, stop trying for
-            // a full 12h. Anything wrong at this point (stale client, banned
-            // handshake) won't fix itself in minutes, and continuing to retry
-            // only risks the account. Any successful connect resets the count.
-            if (!PAIR_JSON) console.log(`⛔ ${reconnectAttempts} reconnects failed (reason: ${reason}). Backing off for 12h.`);
+        const { delayMs, refused, hint } = closeBackoff.onClose(reason);
+        versionRefusals = refused;
+        if (!PAIR_JSON) {
+          if (reason === 515) {
+            console.log('↻ WhatsApp requested restart (code 515). Reconnecting...');
+          } else if (reason === 405) {
+            // A refused build, not a logout: the session stays as it is.
+            console.log(`⚠️  WhatsApp refused ${describeWaVersion()} (405, ${refused} in a row). `
+              + `Reconnecting in ${Math.round(delayMs / 1000)}s...`);
+            if (hint) {
+              console.log('   The session is kept: a 405 is not a logout, so do not re-pair. ' + (WA_VERSION_OVERRIDE
+                ? 'This build is pinned by whatsapp.web_version in config.yaml: update or remove the pin, then restart the gateway.'
+                : 'Run `hermes update`, or pin a current build with whatsapp.web_version in config.yaml and restart the gateway.'));
+            }
           } else {
-            if (!PAIR_JSON) console.log(`⚠️  Connection closed (reason: ${reason}). Reconnect attempt ${reconnectAttempts} in ${Math.round(delay / 1000)}s...`);
+            console.log(`⚠️  Connection closed (reason: ${reason}). Reconnecting in ${Math.round(delayMs / 1000)}s...`);
           }
         }
-        scheduleReconnect(delay);
+        scheduleReconnect(delayMs);
       }
     } else if (connection === 'open') {
       connectionState = 'connected';
-      reconnectAttempts = 0;
-      handshakeFailures = 0;
+      closeBackoff.onOpen();
+      versionRefusals = 0;
       const connectedUser = sock?.user
         ? {
             id: sock.user.id || null,
@@ -667,7 +586,6 @@ async function startSocket() {
 
   sock.ev.on('messages.update', async (updates) => {
     for (const { key, update } of updates || []) {
-      if (key?.fromMe === true) deliveryReceipts.updateStatus(key.id, update?.status);
       if (update?.status !== undefined) enqueueDeliveryStatus({ key, update });
       if (!update?.pollUpdates) continue;
       const pollCreationId = key?.id || update.pollUpdates?.[0]?.pollCreationMessageKey?.id;
@@ -715,13 +633,6 @@ async function startSocket() {
         aggregation,
       });
       enqueuePollUpdateEvent({ key, update: { ...update, pollUpdates }, selectedOptions, aggregation });
-    }
-  });
-
-  sock.ev.on('message-receipt.update', (updates) => {
-    for (const { key, receipt } of updates || []) {
-      if (key?.fromMe !== true) continue;
-      deliveryReceipts.updateReceipt(key?.id, receipt);
     }
   });
 
@@ -785,7 +696,7 @@ async function startSocket() {
             fromMe: true,
             fromOwnerEnabled: FORWARD_OWNER_MESSAGES,
             recentlySent: recentlySentIds,
-            allowlistMatches: (id) => matchesAllowedUser(id, ALLOWED_USERS, SESSION_DIR, authStore.getLidMapping),
+            allowlistMatches: (id) => matchesAllowedUser(id, ALLOWED_USERS, SESSION_DIR),
             messageId: msg.key.id,
             chatId,
           });
@@ -842,8 +753,10 @@ async function startSocket() {
             writeJsonLine({
               event: 'ignored',
               reason: 'self_chat_mode_rejects_non_self',
-              chatId,
-              senderId,
+              // Every other chat on the owner's own account lands here: full ids would turn
+              // bridge.log into a contact and group list (#149860).
+              chatId: redactWhatsAppId(chatId),
+              senderId: redactWhatsAppId(senderId),
             });
           } catch {}
           continue;
@@ -856,7 +769,7 @@ async function startSocket() {
               sessionDir: SESSION_DIR,
             })
           : WHATSAPP_DM_POLICY === 'pairing'
-            || matchesAllowedSender(senderId, senderAltId, ALLOWED_USERS, SESSION_DIR, authStore.getLidMapping);
+            || matchesAllowedSender(senderId, senderAltId, ALLOWED_USERS, SESSION_DIR);
         if (!intakeAllowed) {
           try {
             writeJsonLine({
@@ -1003,7 +916,6 @@ async function startSocket() {
 
 // HTTP server
 const app = express();
-app.use(express.json());
 
 // Host-header validation — defends against DNS rebinding.
 // The bridge binds loopback-only (127.0.0.1) but a victim browser on
@@ -1036,6 +948,24 @@ app.use((req, res, next) => {
   next();
 });
 
+// Challenge-response identity proof: the adapter sends a fresh nonce and no credential, and
+// adopts this listener only when the returned HMAC shows it already holds the session secret.
+// Registered BEFORE the bearer gate so the adapter never discloses the secret to an impostor
+// that bound the port first (it could otherwise replay a reflected bearer as its own proof).
+app.get('/auth-proof', (req, res) => {
+  const challenge = req.headers['x-hermes-bridge-challenge'];
+  if (typeof challenge !== 'string' || !challenge) {
+    return res.status(400).json({ error: 'Missing bridge challenge' });
+  }
+  res.json({ authProof: bridgeAuthProof(BRIDGE_TOKEN, challenge) });
+});
+
+// Every other route (including /health and /messages — inbound text is as sensitive as outbound)
+// requires `Authorization: Bearer <HERMES_WHATSAPP_BRIDGE_TOKEN>`. JSON bodies are parsed only
+// after the gate so an unauthenticated caller cannot drive the body parser.
+app.use(createBridgeAuthMiddleware(BRIDGE_TOKEN));
+app.use(express.json());
+
 // Poll for new messages (long-poll style)
 app.get('/messages', (req, res) => {
   const msgs = messageQueue.splice(0, messageQueue.length).concat(deliveryQueue.splice(0, deliveryQueue.length));
@@ -1048,31 +978,13 @@ app.post('/send', async (req, res) => {
     return res.status(503).json({ error: 'Not connected to WhatsApp' });
   }
 
-  const { chatId, message, replyTo, broadcast, mentions } = req.body;
+  const { chatId, message, replyTo, mentions } = req.body;
   if (!chatId || !message) {
     return res.status(400).json({ error: 'chatId and message are required' });
   }
 
   try {
-    // Anti-ban pacing for REPLIES (not broadcasts). Human sequence is
-    // read → typing → reply, run HERE outside the serialised send queue so
-    // several concurrent chats pace in parallel and stay real-time.
-    if (antiban.enabled && !broadcast) {
-      // 1. Read receipt: a real person opens the chat before replying, so the
-      //    sender sees the message marked read. Only the message we're actually
-      //    replying to (replyTo), best-effort. Skipped when there's no key.
-      if (replyTo) {
-        const quoted = messageStore.get(replyTo);
-        if (quoted?.key) {
-          try { await sock.readMessages([quoted.key]); } catch { /* non-fatal */ }
-        }
-      }
-      // 2. Typing indicator + tiny jitter.
-      try { await antiban.beforeSend({ chatId, sock, broadcast: false, textLength: String(message).length }); }
-      catch { /* non-fatal */ }
-    }
-    const varied = broadcast ? antiban.varyBody(message) : message;
-    const chunks = splitLongMessage(formatOutgoingMessage(varied));
+    const chunks = splitLongMessage(formatOutgoingMessage(message));
     const messageIds = [];
     for (let i = 0; i < chunks.length; i += 1) {
       const { content: payload, options } = buildTextSendPayload(chunks[i], {
@@ -1081,11 +993,9 @@ app.post('/send', async (req, res) => {
         mentions: i === 0 ? mentions : undefined,
         messageStore,
       });
-      const sent = await sendWithTimeout(chatId, payload, options, SEND_TIMEOUT_MS, {
-        broadcast: !!broadcast,
-        textLength: chunks[i].length,
-      });
+      const sent = await sendWithTimeout(chatId, payload, options);
       trackSentMessageId(sent);
+      messageStore.remember(sent);
       if (sent?.key?.id) messageIds.push(sent.key.id);
       if (chunks.length > 1 && i < chunks.length - 1) {
         await sleep(CHUNK_DELAY_MS);
@@ -1142,7 +1052,7 @@ app.post('/send-media', async (req, res) => {
     return res.status(503).json({ error: 'Not connected to WhatsApp' });
   }
 
-  const { chatId, filePath, mediaType, caption, fileName, broadcast, mentions } = req.body;
+  const { chatId, filePath, mediaType, caption, fileName, mentions } = req.body;
   if (!chatId || !filePath) {
     return res.status(400).json({ error: 'chatId and filePath are required' });
   }
@@ -1228,11 +1138,9 @@ app.post('/send-media', async (req, res) => {
 
     msgPayload = addMentions(msgPayload, mentions);
 
-    const sent = await sendWithTimeout(chatId, msgPayload, {}, SEND_TIMEOUT_MS, {
-      broadcast: !!broadcast,
-      textLength: (caption || '').length,
-    });
+    const sent = await sendWithTimeout(chatId, msgPayload);
     trackSentMessageId(sent);
+    messageStore.remember(sent);
     res.json({ success: true, messageId: sent?.key?.id });
   } catch (err) {
     res.status(500).json({ error: err.message });
@@ -1256,6 +1164,7 @@ app.post('/send-poll', async (req, res) => {
     const payload = buildPollPayload({ question, options, selectableCount });
     const sent = await sendWithTimeout(chatId, payload);
     trackSentMessageId(sent);
+    rememberSentMessage(sent, payload);
     res.json({ success: true, messageId: sent?.key?.id });
   } catch (err) {
     res.status(400).json({ error: err.message });
@@ -1277,6 +1186,7 @@ app.post('/send-location', async (req, res) => {
     const payload = buildLocationPayload({ latitude, longitude, name, address });
     const sent = await sendWithTimeout(chatId, payload);
     trackSentMessageId(sent);
+    messageStore.remember(sent);
     res.json({ success: true, messageId: sent?.key?.id });
   } catch (err) {
     res.status(400).json({ error: err.message });
@@ -1331,16 +1241,12 @@ app.get('/chat/:id', async (req, res) => {
 
   if (isGroup && sock) {
     try {
-      // Route through the cache so /chat lookups don't add to groupMetadata
-      // network pressure (shares the same TTL'd snapshot as the send path).
-      const metadata = await resolveGroupMetadata(chatId);
-      if (metadata) {
-        return res.json({
-          name: metadata.subject,
-          isGroup: true,
-          participants: metadata.participants.map(p => p.id),
-        });
-      }
+      const metadata = await sock.groupMetadata(chatId);
+      return res.json({
+        name: metadata.subject,
+        isGroup: true,
+        participants: metadata.participants.map(p => p.id),
+      });
     } catch {
       // Fall through to default
     }
@@ -1353,12 +1259,6 @@ app.get('/chat/:id', async (req, res) => {
   });
 });
 
-app.get('/message-status/:id', (req, res) => {
-  const status = deliveryReceipts.get(req.params.id);
-  if (!status) return res.status(404).json({ error: 'Unknown message id' });
-  return res.json(status);
-});
-
 // Health check
 app.get('/health', (req, res) => {
   res.json({
@@ -1366,8 +1266,10 @@ app.get('/health', (req, res) => {
     queueLength: messageQueue.length,
     uptime: process.uptime(),
     scriptHash: SCRIPT_HASH,
-    antiban: antiban.enabled,
     sendReadReceipts: SEND_READ_RECEIPTS,
+    waVersion: waVersion.version ? waVersion.version.join('.') : null,
+    waVersionSource: waVersion.source,
+    versionRefusals,
     // path.resolve, not realpath: the adapter compares against os.path.abspath, which keeps symlinks.
     session: path.resolve(SESSION_DIR),
     capabilities: { outboundMentions: true },
@@ -1392,6 +1294,11 @@ if (PAIR_ONLY) {
     process.exit(1);
   });
 } else {
+  if (!BRIDGE_TOKEN) {
+    // Refusing beats serving: without a secret every local process could read and send as the user.
+    console.error('HERMES_WHATSAPP_BRIDGE_TOKEN is required; start the bridge through `hermes gateway`.');
+    process.exit(1);
+  }
   const server = app.listen(PORT, '127.0.0.1', () => {
     console.log(`🌉 WhatsApp bridge listening on port ${PORT} (mode: ${WHATSAPP_MODE})`);
     console.log(`📁 Session stored in: ${SESSION_DIR}`);

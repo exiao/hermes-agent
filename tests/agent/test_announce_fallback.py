@@ -1,14 +1,12 @@
 """Tests for the ``agent.announce_fallback`` config flag.
 
-When ``announce_fallback`` is True the agent emits fallback status lines live
-(via ``_emit_status`` → CLI ``_vprint`` + gateway ``status_callback``) instead
-of buffering them.  When False (default) the lines are buffered and dropped on
-successful recovery, preserving the quiet behavior.
+When ``announce_fallback`` is True the switch notice goes through upstream's live
+``fallback_notice.announce_fallback_switch``.  When False (default) it is buffered
+with the retry chatter (dropped on successful recovery, flushed on terminal failure)
+and held as the hidden notice upstream's turn-start reconciliation reads.
 
-The helper under test, ``AIAgent._announce_or_buffer_fallback``, only depends on
-three attributes (``_announce_fallback``, ``_emit_status``, ``_buffer_status``),
-so we bind the real, unbound method to a lightweight stub rather than importing
-the full ~4800-line module with its heavy optional deps.
+The helper under test, ``AIAgent._announce_or_buffer_fallback``, is bound onto a
+lightweight stub rather than importing the full module with its heavy optional deps.
 """
 
 from __future__ import annotations
@@ -42,9 +40,14 @@ def stub():
     s = Stub()
     s.emitted = []
     s.buffered = []
-    s._emit_status = lambda msg: s.emitted.append(msg)
-    s._buffer_status = lambda msg: s.buffered.append(msg)
+    s._buffer_diagnostic_status = lambda msg: s.buffered.append(msg)
     return s
+
+
+@pytest.fixture(autouse=True)
+def _live_switch(monkeypatch, stub):
+    monkeypatch.setattr("agent.fallback_notice.announce_fallback_switch",
+                        lambda agent, msg: agent.emitted.append(msg))
 
 
 def test_flag_on_emits_live(stub):
@@ -59,6 +62,8 @@ def test_flag_off_buffers(stub):
     stub._announce_or_buffer_fallback("⚠️ trying fallback...")
     assert stub.buffered == ["⚠️ trying fallback..."]
     assert stub.emitted == []
+    # Held so a later "primary restored" line is suppressed for a switch the user never saw.
+    assert stub._hidden_fallback_notice == "⚠️ trying fallback..."
 
 
 def test_missing_attr_defaults_to_buffer(stub):

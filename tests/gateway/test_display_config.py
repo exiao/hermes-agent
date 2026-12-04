@@ -68,31 +68,22 @@ class TestResolveDisplaySetting:
         assert resolve_display_setting(config, "slack", "tool_progress") == "off"
         assert resolve_display_setting(config, "telegram", "tool_progress") == "all"
 
-# ---------------------------------------------------------------------------
-# hide_code_in_progress defaults
-# ---------------------------------------------------------------------------
-
 class TestHideCodeInProgressDefaults:
-    """Code-bearing tool previews must be hidden by default on customer-facing
-    channels but shown by default on personal/CLI ones."""
+    """Code-bearing tool previews are hidden by default on the customer-facing WhatsApp Cloud
+    channel and shown by default on personal ones (fork)."""
 
-    def test_whatsapp_hides_code_by_default(self):
-        """WhatsApp declares supports_code_blocks=True and is the canonical
-        customer channel, so with stock config it must default to hiding raw
-        commands/code rather than falling through to the global False."""
+    def test_whatsapp_cloud_hides_code_by_default(self):
         from gateway.display_config import resolve_display_setting
         from hermes_cli.plugins import discover_plugins
-        discover_plugins()  # WhatsApp is a plugin platform; its PlatformEntry carries the default
-        assert resolve_display_setting({}, "whatsapp", "hide_code_in_progress") is True
+        discover_plugins()  # WhatsApp Cloud is a plugin platform; its PlatformEntry carries the default
+        assert resolve_display_setting({}, "whatsapp_cloud", "hide_code_in_progress") is True
 
-    def test_whatsapp_opt_out_still_possible(self):
-        """A personal WhatsApp install can opt back out explicitly."""
+    def test_whatsapp_cloud_opt_out_still_possible(self):
         from gateway.display_config import resolve_display_setting
-        config = {"display": {"platforms": {"whatsapp": {"hide_code_in_progress": False}}}}
-        assert resolve_display_setting(config, "whatsapp", "hide_code_in_progress") is False
+        config = {"display": {"platforms": {"whatsapp_cloud": {"hide_code_in_progress": False}}}}
+        assert resolve_display_setting(config, "whatsapp_cloud", "hide_code_in_progress") is False
 
     def test_personal_platforms_keep_code_visible(self):
-        """Telegram/Discord/global default keep the developer-friendly full command."""
         from gateway.display_config import resolve_display_setting
         assert resolve_display_setting({}, "telegram", "hide_code_in_progress") is False
         assert resolve_display_setting({}, "discord", "hide_code_in_progress") is False
@@ -213,7 +204,7 @@ class TestInstallerSeededConfigThroughGatewayResolver:
         assert_keeps_platform_display_defaults(seeded)
         # ...and through the resolver the gateway turn actually calls (same arguments as gateway/run_turn.py).
         assert _resolve_gateway_display_bool(
-            seeded, "qqbot", "show_reasoning", default=False, platform=Platform.QQBOT,
+            seeded, "telegram", "show_reasoning", default=False, platform=Platform.TELEGRAM,
             require_platform_override_for={Platform.MATTERMOST},
         ) is False
 
@@ -225,7 +216,7 @@ class TestInstallerSeededConfigThroughGatewayResolver:
         (tmp_path / "config.yaml").write_text("display:\n  show_reasoning: true\n")
         cfg = _load_gateway_config(tmp_path / "config.yaml")
         assert _resolve_gateway_display_bool(
-            cfg, "qqbot", "show_reasoning", default=False, platform=Platform.QQBOT,
+            cfg, "telegram", "show_reasoning", default=False, platform=Platform.TELEGRAM,
             require_platform_override_for={Platform.MATTERMOST},
         ) is True
 

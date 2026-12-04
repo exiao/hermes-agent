@@ -12,7 +12,7 @@ import logging
 import unittest
 from unittest.mock import patch
 
-from tools.delegate_tool import _normalize_toolset_names
+from agent.subagents.spawn import _normalize_toolset_names
 from tools.registry import ToolRegistry
 
 
@@ -64,7 +64,7 @@ class TestToolsetAliasNormalization(unittest.TestCase):
         self.assertEqual(_normalize_toolset_names(names), names)
 
     def test_unknown_name_is_dropped_and_warns(self):
-        with self.assertLogs("tools.delegate_tool", level="WARNING") as cm:
+        with self.assertLogs("agent.subagents.spawn", level="WARNING") as cm:
             result = _normalize_toolset_names(["terminal", "totally_bogus"])
         self.assertEqual(result, ["terminal"])
         self.assertTrue(

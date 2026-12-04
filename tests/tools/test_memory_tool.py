@@ -653,7 +653,11 @@ class TestMemoryBatch:
             store=store,
         ))
         assert result["success"] is False
-        assert "600/500 chars" in result["error"]
+        # A one-item add batch is the advertised single add: upstream answers it with the
+        # legacy add's over-budget wording (current usage, entry size, exact overage).
+        assert "Memory at 0/500 chars" in result["error"]
+        assert "(600 chars)" in result["error"]
+        assert "exceed the limit by 100 chars" in result["error"]
         assert len(store.memory_entries) == 0
 
     def test_batch_new_text_alias_for_content(self, store):
@@ -1092,7 +1096,7 @@ class TestBackgroundReviewDeleteGate:
         # Fail-closed: the standing rule is still on disk.
         assert "never create records without permission" in store._entries_for("memory")
         # The proposal itself landed in the pending store for the user to approve or discard.
-        from tools.write_approval import MEMORY, get_pending
+        from approval.write_approval import MEMORY, get_pending
         record = get_pending(MEMORY, result["pending_id"])
         assert record["payload"]["action"] == "remove"
         assert record["origin"] == "background_review"

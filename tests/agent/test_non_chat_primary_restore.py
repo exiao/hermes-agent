@@ -9,8 +9,8 @@ _TEST_KEY = "test-" + "key-12345678"
 
 def _make_agent():
     with (
-        patch("model_tools.get_tool_definitions", return_value=[]),
-        patch("model_tools.check_toolset_requirements", return_value={}),
+        patch("tools.schemas.get_tool_definitions", return_value=[]),
+        patch("tools.schemas.check_toolset_requirements", return_value={}),
         patch("agent.process_bootstrap.OpenAI"),
         patch("agent.context_compressor.get_model_context_length", return_value=200_000),
         patch("agent.anthropic_adapter.build_anthropic_client", return_value=MagicMock()),
@@ -30,6 +30,9 @@ def _make_agent():
 
 def _restore_after_fallback(primary_model):
     agent = _make_agent()
+    # Fork: agent.announce_fallback off (default) buffers the switch and posts no "restored" line
+    # for it (tests/agent/test_announce_fallback.py); this test asserts the live-notice behaviour.
+    agent._announce_fallback = True
     agent._primary_runtime["model"] = primary_model
     agent._primary_runtime["provider"] = "alibaba-token-plan"
     fb_client = MagicMock()

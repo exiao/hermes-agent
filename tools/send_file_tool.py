@@ -26,9 +26,9 @@ MAX_FILE_SIZE = 100 * 1024 * 1024
 SEND_FILE_SCHEMA = {
     "name": "send_file",
     "description": (
-        "Attach a local file to the current chat (Signal, Telegram, Discord, "
-        "Slack, etc.). Any file type: docs, config, code, archives, images, "
-        "audio, video. Returns a MEDIA:<path> string.\n\n"
+        "Attach a local file to the current chat. Works on Signal, Telegram, "
+        "Discord, Slack and other chats, for any file type (docs, config, code, "
+        "archives, images, audio, video). Returns a MEDIA:<path> string.\n\n"
         "You MUST echo the returned MEDIA:<path> verbatim in your final reply "
         "text (own line, blank line above). The gateway scans reply text, not "
         "tool results. Skipping this step silently sends zero attachments. "

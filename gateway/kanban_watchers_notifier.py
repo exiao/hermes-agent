@@ -117,14 +117,22 @@ def _wake_scope_id(adapter: Any, sub: dict) -> Optional[str]:
 
 _ANCHORLESS_WARNED: set[tuple] = set()
 
+# Chat types whose ``chat_id`` is the thread's own id, not the conversation it lives in: only those
+# rows need a recorded ``parent_chat_id`` to be placed under a channel-level route.
+_THREAD_CHAT_TYPES = frozenset({"thread", "forum", "forum_post", "forum-post", "topic"})
+
+
+def _chat_type_of(sub: dict, metadata: dict) -> str:
+    """The subscription's chat type, normalized; ``""`` when the row records none."""
+    return str(sub.get("chat_type") or metadata.get("chat_type") or "").strip().lower()
+
 
 def _warn_anchorless_thread_sub_once(sub: dict, platform: str) -> None:
     """A thread-shaped subscription without ``parent_chat_id`` cannot match a channel-level
     ``profile_routes`` entry, so the fail-closed route gate skips it on every tick. Say so ONCE per
     row at WARNING — a subscription that can never deliver was invisible below DEBUG (#110919)."""
     metadata = sub.get("delivery_metadata") or {}
-    thread_like = bool(sub.get("thread_id")) or (sub.get("chat_type") or metadata.get("chat_type")) in {
-        "thread", "forum", "forum_post", "forum-post", "topic"}
+    thread_like = bool(sub.get("thread_id")) or _chat_type_of(sub, metadata) in _THREAD_CHAT_TYPES
     if not thread_like or metadata.get("parent_chat_id"):
         return
     key = (sub.get("task_id"), platform, sub.get("chat_id"), sub.get("thread_id") or "")
@@ -183,9 +191,19 @@ def _adapter_for_subscription(runner: Any, platform: Any, sub: dict, owner_profi
     parent = metadata.get("parent_chat_id")
     chat, thread = sub.get("chat_id"), sub.get("thread_id") or None
     user_id = sub.get("user_id") or None
-    thread_like = bool(thread) or (sub.get("chat_type") or metadata.get("chat_type")) in {
-        "thread", "forum", "forum_post", "forum-post", "topic",
-    }
+    chat_type = _chat_type_of(sub, metadata)
+    thread_like = bool(thread) or chat_type in _THREAD_CHAT_TYPES
+    # The anchor a channel route may stand in for. Only a KNOWN non-thread ``chat_type`` proves
+    # ``chat`` is the conversation a thread lives in: a DM or a channel carries its own parent, so
+    # only a route that really names that chat may claim it — standing the ROUTE's chat in instead
+    # let any channel route on the platform match itself and refuse a DM thread the default profile
+    # owns (#151520). Known means supplied by the subscriber (``add_notify_sub`` copies it into the
+    # metadata): the row column defaults to 'dm' when none was given, so a CLI Discord thread row
+    # storing the thread's own id in ``chat_id`` would read as hosted. Such a row, and an untyped
+    # legacy one, has no knowable parent and the ordered gate keeps its historical assumption: an
+    # earlier channel route is never skipped (#110919).
+    stated_type = str(metadata.get("chat_type") or "").strip().lower()
+    hosted_parent = chat if thread_like and stated_type and stated_type not in _THREAD_CHAT_TYPES else None
     # Preserve canonical route order, including equal-specificity ties. An older
     # row missing an anchor must not skip a potentially winning route. Reuse the
     # route's matcher (including platform-specific identity aliases), not a second
@@ -205,7 +223,8 @@ def _adapter_for_subscription(runner: Any, platform: Any, sub: dict, owner_profi
             served = {name for name, _home in _multiplex_profile_homes(config)}
             return primary if profile in served else None
         if route.matches(platform.value, guild_id=guild or route.guild_id, chat_id=chat,
-                         thread_id=thread, parent_chat_id=parent or (route.chat_id if thread_like else None),
+                         thread_id=thread,
+                         parent_chat_id=parent or hosted_parent or (route.chat_id if thread_like else None),
                          user_id=user_id or route.user_id):
             return None
     # A stateless (api_server) subscription carries a RAW session id, not a routable chat, so no
@@ -389,65 +408,6 @@ def _first_line(text: str, limit: int) -> str:
     return lines[0][:limit] if lines else text[:limit]
 
 
-_COORDINATOR_BLOCK_KINDS = frozenset(("blocked", "block_loop_detected"))
-_AGENT_OWNED_BLOCKERS_KEY = "agent_owned_blockers"
-_COORDINATOR_PROFILE_KEY = "coordinator_profile"
-
-
-def _coordinator_profile_is_served(sub: dict, runner: Any) -> bool:
-    """Reject coordinator targets that this gateway cannot route."""
-    target = _coordinator_profile(sub)
-    owner = str(sub.get("notifier_profile") or "").strip()
-    if not target or target == owner:
-        return True
-    config = getattr(runner, "config", None)
-    if config is None:
-        return True
-    if not getattr(config, "multiplex_profiles", False):
-        return False
-    try:
-        from hermes_cli.profiles import profiles_to_serve
-        served = {
-            name for name, _ in profiles_to_serve(multiplex=True)
-        }
-    except Exception:
-        return False
-    return target in served
-
-
-def _is_coordinator_blocker(ev: Any, sub: dict, runner: Any = None) -> bool:
-    """Return true only for an explicit, routable coordinator handoff.
-
-    Block kind and reason text are deliberately ignored: an ambiguous or
-    permission-related block stays visible unless both the event owner and the
-    subscription opt in to the coordinator wake contract. A single-profile
-    gateway cannot honor a different coordinator profile, so it keeps the
-    blocker on the originating human path instead of suppressing it.
-    """
-    payload = getattr(ev, "payload", None) or {}
-    metadata = sub.get("delivery_metadata")
-    if not _coordinator_profile_is_served(sub, runner):
-        return False
-    return (
-        getattr(ev, "kind", "") in _COORDINATOR_BLOCK_KINDS
-        and "owner" in payload
-        and payload.get("owner") == "coordinator"
-        and isinstance(metadata, dict)
-        and metadata.get(_AGENT_OWNED_BLOCKERS_KEY) is True
-        and (sub.get("delivery_mode") or "notify") in ("notify+wake", "wake")
-    )
-
-
-def _coordinator_profile(sub: dict) -> str:
-    metadata = sub.get("delivery_metadata")
-    profile = metadata.get(_COORDINATOR_PROFILE_KEY) if isinstance(metadata, dict) else None
-    return str(profile or sub.get("notifier_profile") or "").strip()
-
-
-def _fmt_block_loop(ev, n) -> tuple:
-    return _fmt_block_loop_detected(ev, n)
-
-
 def _fmt_completed(ev, n) -> tuple:
     # Prefer the run summary from the event payload; fall back to task.result for legacy rows.
     wake_handoff = None
@@ -557,7 +517,7 @@ class _KanbanNotification:
 
     def __init__(self, runner: Any, d: dict, *, platform_cls: Any, sub_fail_counts: dict) -> None:
         self.runner = runner
-        self.d = dict(d)
+        self.d = d
         self.platform_cls = platform_cls
         self.sub_fail_counts = sub_fail_counts
         self.sub = sub = d["sub"]
@@ -579,9 +539,6 @@ class _KanbanNotification:
         # Worker handoff carried into the synthetic wake turn so the woken
         # creator doesn't re-decompose work already on the board.
         self.wake_handoff = self.wake_review_detail = self.session_key = self.synth = ""
-        self.coordinator_blockers: set[int] = set()
-        self.wake_owner = False
-        self.wake_profile = self.sub_profile
         self.plat: Any = None
         self.adapter: Any = None
         self.is_push_adapter = True
@@ -604,21 +561,15 @@ class _KanbanNotification:
         self.sub_fail_counts.pop(self.sub_key, None)
 
     async def delivery_failed(self, fmt: str, prefix: tuple, drop_fmt: str, exc: Exception, exc_info: bool) -> None:
-        """Bump failures; drop ordinary subs at the limit, but keep coordinator-only wakes retriable."""
-        fails = min(self.sub_fail_counts.get(self.sub_key, 0) + 1, MAX_SEND_FAILURES)
+        """Bump the failure counter; drop the sub past the limit, else rewind the claim so the next tick retries."""
+        fails = self.sub_fail_counts.get(self.sub_key, 0) + 1
         self.sub_fail_counts[self.sub_key] = fails
         logger.warning(fmt, *prefix, fails, MAX_SEND_FAILURES, exc, exc_info=exc_info)
-        if fails >= MAX_SEND_FAILURES and not self.coordinator_blockers:
+        if fails >= MAX_SEND_FAILURES:
             logger.warning(drop_fmt, self.task_id, self.platform_str, fails)
             await self.unsub()
             self.clear_failures()
         else:
-            if fails >= MAX_SEND_FAILURES:
-                logger.warning(
-                    "kanban notifier: retaining coordinator subscription %s on %s after %d "
-                    "consecutive wake failures",
-                    self.task_id, self.platform_str, fails,
-                )
             await self.rewind()
 
     async def _wake_failed(self, fmt: str, exc: Exception) -> None:
@@ -629,7 +580,6 @@ class _KanbanNotification:
 
     def format_event(self, ev: Any) -> Optional[str]:
         """Render one event; accumulates wake handoff/review detail. None → silent kind."""
-        payload = getattr(ev, "payload", None) or {}
         formatter = _EVENT_FORMATTERS.get(ev.kind)
         if formatter is None:
             return None
@@ -638,18 +588,6 @@ class _KanbanNotification:
             self.wake_handoff = handoff
         if review_detail is not None:
             self.wake_review_detail = review_detail
-        if _is_coordinator_blocker(ev, self.sub, self.runner):
-            self.coordinator_blockers.add(ev.id)
-            self.wake_owner = True
-            reason = _safe_review_reason(_payload(ev, "reason"))
-            if payload.get("owner") == "coordinator":
-                self.wake_handoff = (
-                    f"Coordinator-owned blocker: {reason or 'the task requires routine repair'}"
-                )
-            else:
-                self.wake_handoff = (
-                    f"Coordinator assessment required: {reason or 'the block owner is unknown'}"
-                )
         return msg
 
     def build_wake_text(self) -> None:
@@ -659,7 +597,6 @@ class _KanbanNotification:
         self.wake_diagnostic = all(diagnostic_event(ev) for ev in self.d["events"] if ev.kind in self.wake_kinds)
         if not self.wake_kinds:
             return
-        self.wake_profile = _coordinator_profile(self.sub) if self.wake_owner else self.sub_profile
         if self.is_push_adapter:
             self.session_key = getattr(task, "session_id", None) or ""
         else:
@@ -681,20 +618,11 @@ class _KanbanNotification:
             synth += "\n" + t("gateway.kanban.wake.handoff", summary=self.wake_handoff)
         if self.wake_review_detail:
             synth += "\n" + t("gateway.kanban.wake.review_detail", reason=self.wake_review_detail)
-        if self.wake_owner:
-            synth += (
-                "\nOwner: coordinating assistant. Resolve this routine repair or assess the unknown owner "
-                "within existing authority; "
-                "if a concrete scope, spend, permission, production, or policy decision is required, "
-                "escalate it to the human instead of retrying or approving it. If no user-facing reply is "
-                "needed after the repair, reply exactly NO_REPLY (or [SILENT]) so the routine notice is not "
-                "echoed to the human."
-            )
         self.synth = synth + "\n\n" + t("gateway.kanban.wake.guidance")
 
     def _log_woke(self) -> None:
         logger.info("kanban notifier: woke agent for %s on %s/%s profile=%s events=%s",
-                    self.task_id, self.platform_str, self.sub["chat_id"], self.wake_profile or "default", self.wake_kinds)
+                    self.task_id, self.platform_str, self.sub["chat_id"], self.sub_profile or "default", self.wake_kinds)
 
     def _served_wake_profile(self) -> Optional[str]:
         """The subscription's profile when THIS gateway is a multiplexer serving it, else ``None``.
@@ -702,17 +630,17 @@ class _KanbanNotification:
         ``None`` keeps the historical path: a standalone ``hermes -p <name>`` gateway owns its own
         listener and key, so its api_server wakes keep using the HTTP self-post.
         """
-        if not self.wake_profile:
+        if not self.sub_profile:
             return None
         if not getattr(getattr(self.runner, "config", None), "multiplex_profiles", False):
             return None
-        return self.wake_profile
+        return self.sub_profile
 
-    def _owner_scope(self, profile: Optional[str] = None):
+    def _owner_scope(self):
         """Runtime scope of the subscription's profile under multiplex, else a no-op context."""
         runner = self.runner
-        served_profile = self.sub_profile if profile is None else profile
-        if not served_profile or not getattr(getattr(runner, "config", None), "multiplex_profiles", False):
+        served_profile = self._served_wake_profile()
+        if not served_profile:
             return contextlib.nullcontext()
         from gateway.run import _async_profile_runtime_scope
         from gateway.session import SessionSource
@@ -728,9 +656,9 @@ class _KanbanNotification:
             # shared listener's /p/<profile>/ self-post would need the profile's own
             # API_SERVER_KEY, which a route-only profile legitimately does not have, and an
             # unprefixed self-post would resume the session in the DEFAULT profile's store.
-            async with self._owner_scope(self.wake_profile):
+            async with self._owner_scope():
                 await deliver_wake(self.adapter, text=self.synth, session_id=self.session_key,
-                                   profile=self._served_wake_profile() or (self.wake_profile if self.wake_owner else None),
+                                   profile=self._served_wake_profile(),
                                    notification_category="diagnostic" if self.wake_diagnostic else "result")
             self._log_woke()
             return
@@ -749,18 +677,19 @@ class _KanbanNotification:
         _source = SessionSource(
             platform=self.plat, chat_id=sub["chat_id"], chat_type=_chat_type or "group",
             thread_id=sub.get("thread_id") or None, user_id=sub.get("user_id"), user_id_alt=sub.get("user_id_alt"),
-            profile=self.wake_profile or None, scope_id=_wake_scope_id(self.adapter, sub),
+            profile=self.sub_profile or None, scope_id=_wake_scope_id(self.adapter, sub),
             parent_chat_id=_delivery_meta.get("parent_chat_id"),
         )
         _source._transport_adapter_ref = weakref.ref(self.adapter)
         from gateway.run import _async_profile_runtime_scope
-        if self.wake_profile and getattr(getattr(self.runner, "config", None), "multiplex_profiles", False):
+        if self.sub_profile and getattr(getattr(self.runner, "config", None), "multiplex_profiles", False):
             from hermes_cli.profiles import profile_exists
-            if not profile_exists(self.wake_profile):
-                raise RuntimeError(f"Kanban wake profile {self.wake_profile!r} no longer exists")
+            if not profile_exists(self.sub_profile):
+                raise RuntimeError(f"Kanban wake profile {self.sub_profile!r} no longer exists")
         async with _async_profile_runtime_scope(self.runner._resolve_profile_home_for_source(_source)):
             await deliver_wake(self.adapter, text=self.synth, session_id=self.session_key, source=_source,
-                               notification_category="diagnostic" if self.wake_diagnostic else "result")
+                               notification_category="diagnostic" if self.wake_diagnostic else "result",
+                               display_text=self.synth.partition("\n")[0])
         self._log_woke()
 
     async def _send_event(self, ev: Any, msg: str) -> bool:
@@ -801,20 +730,9 @@ class _KanbanNotification:
 
     async def _send_pings(self) -> bool:
         """Send every text ping; False when a send failed (claim already rewound/dropped)."""
-        # Discover coordinator blockers before sending ordinary events. If an earlier
-        # passive send fails, the batch must still be retained for the later mandatory wake.
-        self.coordinator_blockers.update(
-            ev.id for ev in self.d["events"] if _is_coordinator_blocker(ev, self.sub, self.runner)
-        )
         for ev in self.d["events"]:
             msg = self.format_event(ev)
             if msg is None:
-                continue
-            if ev.id in self.coordinator_blockers:
-                logger.debug(
-                    "kanban notifier: suppressing passive coordinator blocker for %s",
-                    self.task_id,
-                )
                 continue
             # Non-push adapters (api_server) always report SendResult(success=False)
             # from send(); treating that as failure would drop the sub forever and
@@ -867,39 +785,26 @@ class _KanbanNotification:
         from gateway.wake import adapter_supports_push
         self.is_push_adapter = adapter_supports_push(adapter)
 
-        events = self.d["events"]
-        self.coordinator_blockers = {
-            ev.id for ev in events if _is_coordinator_blocker(ev, self.sub, self.runner)
-        }
-        # Keep the full claim while settling contiguous groups for their own
-        # profile. A failed group retries after the last accepted group.
-        groups: list[list[Any]] = []
-        coordinator = None
-        for ev in events:
-            owner = ev.id in self.coordinator_blockers
-            if not groups or (ev.kind in _EVENT_FORMATTERS and owner != coordinator):
-                groups.append([])
-                coordinator = owner
-            groups[-1].append(ev)
-        for group in groups:
-            self.d["events"] = group
-            self.wake_handoff = self.wake_review_detail = self.synth = ""
-            self.wake_owner = False
-            self.wake_profile = self.sub_profile
-            if not await self._deliver_events():
-                return
-            self.d["old_cursor"] = group[-1].id
-            self.coordinator_blockers.difference_update(ev.id for ev in group)
-        await self.advance()
-        if self.task and self.task.status == "archived":
-            await self.unsub()
-
-    async def _deliver_events(self) -> bool:
         # Pings, artifact uploads (media policy) and the wake text (display.language) all read the
         # SUBSCRIBER profile's config; the notifier thread itself runs in the launch profile's scope.
-        async with self._owner_scope():
+        from gateway.profile_routing import ProfileRouteRejected
+        try:
+            owner_scope = self._owner_scope()
+        except ProfileRouteRejected as exc:
+            # Never ping/wake under the launch profile. A parked profile may be served again; a
+            # deleted one counts as a failure so its subscription is eventually dropped.
+            from hermes_cli.profiles import profile_exists
+            if profile_exists(self.sub_profile):
+                await self.rewind()
+            else:
+                await self.delivery_failed(
+                    "kanban notifier: profile of %s on %s is not served (attempt %d/%d): %s",
+                    (self.task_id, self.platform_str),
+                    "kanban notifier: dropping subscription %s on %s after %d refusals", exc, False)
+            return
+        async with owner_scope:
             if not await self._send_pings():
-                return False
+                return
             # All text pings delivered (or skipped for non-push / wake-only).
             original_events = self.d["events"]
             from gateway.warning_notifications import warning_notifications_enabled
@@ -914,12 +819,11 @@ class _KanbanNotification:
                     continue
                 self.d = {**self.d, "events": events}
                 self.wake_handoff = self.wake_review_detail = ""
-                self.wake_owner = False
                 for ev in events:
                     self.format_event(ev)
                 self.build_wake_text()
                 if self.wake_kinds:
-                    wake_payloads.append((self.synth, self.wake_diagnostic, self.wake_kinds, self.wake_profile, self.wake_owner))
+                    wake_payloads.append((self.synth, self.wake_diagnostic, self.wake_kinds))
             self.d = {**self.d, "events": original_events}
         is_push = self.is_push_adapter
         from gateway.wake import WakeNotAccepted
@@ -927,22 +831,26 @@ class _KanbanNotification:
         # A requested wake is required even when its passive ping already landed.
         if wake_payloads:
             try:
-                for self.synth, self.wake_diagnostic, self.wake_kinds, self.wake_profile, self.wake_owner in wake_payloads:
+                for self.synth, self.wake_diagnostic, self.wake_kinds in wake_payloads:
                     await self.wake()
                 self.clear_failures()
             except WakeNotAccepted:
                 # Startup / full queue is not a dead destination. Keep the durable
                 # subscription alive regardless of how long admission takes.
                 await self.rewind()
-                return False
+                return
             except Exception as _wk_err:
                 await self._wake_failed(
                     "kanban notifier: wake-only delivery failed for %s (attempt %d/%d): %s" if is_push
                     else "kanban notifier: wake self-post failed for %s (attempt %d/%d): %s",
                     _wk_err,
                 )
-                return False
+                return
 
+        # Delivery complete: advance the cursor (the dedup mechanism).
+        await self.advance()
         if not is_push:
             self.clear_failures()
-        return True
+        # Unsubscribe only on archive; ``done`` is reversible.
+        if self.task and self.task.status == "archived":
+            await self.unsub()

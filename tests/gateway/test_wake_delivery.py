@@ -67,8 +67,7 @@ async def _serve(handler, path="/v1/chat/completions"):
     return runner, port
 
 
-@pytest.mark.parametrize("profile", ["", "coordinator"])
-def test_deliver_wake_non_push_self_posts_raw_session_id(monkeypatch, profile):
+def test_deliver_wake_non_push_self_posts_raw_session_id(monkeypatch):
     """The self-post carries the RAW session id header + bearer auth and a
     single user message with stream=false — the exact entry point real
     gateway turns use."""
@@ -83,11 +82,10 @@ def test_deliver_wake_non_push_self_posts_raw_session_id(monkeypatch, profile):
         return web.json_response({"choices": [{"message": {"content": "ok"}}]})
 
     async def run():
-        path = f"/p/{profile}/v1/chat/completions" if profile else "/v1/chat/completions"
-        runner, port = await _serve(handler, path)
+        runner, port = await _serve(handler)
         try:
             adapter = ApiServerLikeAdapter(host="0.0.0.0", port=port, key="sekrit")
-            await deliver_wake(adapter, text="task done — wake", session_id="raw-sid-42", profile=profile)
+            await deliver_wake(adapter, text="task done — wake", session_id="raw-sid-42")
         finally:
             await runner.cleanup()
 
@@ -98,6 +96,66 @@ def test_deliver_wake_non_push_self_posts_raw_session_id(monkeypatch, profile):
     assert seen["body"]["messages"] == [
         {"role": "user", "content": "task done — wake"}
     ]
+
+
+def test_deliver_wake_for_a_served_coordinator_profile_runs_in_that_profile(monkeypatch):
+    """A coordinator (served secondary) wake must land in the coordinator's own session, never
+    the default profile's. It runs in-process under that profile — no HTTP self-post at all
+    (an unprefixed post would resume the DEFAULT store; the ``/p/<profile>/`` mirror needs a
+    key a route-only profile does not have)."""
+    from aiohttp import web
+
+    http_hits = []
+
+    async def handler(request):  # any path: a hit at all is a failure
+        http_hits.append(request.path)
+        return web.json_response({"choices": []})
+
+    class InProcessAdapter(ApiServerLikeAdapter):
+        def __init__(self, **kw):
+            super().__init__(**kw)
+            self.turns = []
+
+        async def run_internal_session_turn(self, **kw):
+            self.turns.append(kw)
+
+    async def run():
+        from aiohttp import web as _web
+        app = _web.Application()
+        app.router.add_route("*", "/{tail:.*}", handler)
+        runner = _web.AppRunner(app)
+        await runner.setup()
+        site = _web.TCPSite(runner, "127.0.0.1", 0)
+        await site.start()
+        port = site._server.sockets[0].getsockname()[1]
+        try:
+            adapter = InProcessAdapter(host="0.0.0.0", port=port, key="sekrit")
+            await deliver_wake(adapter, text="task done — wake", session_id="raw-sid-42",
+                               profile="coordinator")
+            return adapter
+        finally:
+            await runner.cleanup()
+
+    adapter = asyncio.run(run())
+    assert http_hits == []
+    assert len(adapter.turns) == 1
+    turn = adapter.turns[0]
+    assert turn["profile"] == "coordinator"
+    assert turn["session_id"] == "raw-sid-42"
+    assert turn["text"] == "task done — wake"
+
+    # No in-process route: fail closed rather than self-post as the default profile.
+    async def run_closed():
+        runner, port = await _serve(handler)
+        try:
+            await deliver_wake(ApiServerLikeAdapter(port=port, key="sekrit"), text="x",
+                               session_id="raw-sid-42", profile="coordinator")
+        finally:
+            await runner.cleanup()
+
+    with pytest.raises(RuntimeError, match="in-process"):
+        asyncio.run(run_closed())
+    assert http_hits == []
 
 
 def test_deliver_wake_retries_429_then_succeeds(monkeypatch):
@@ -129,23 +187,28 @@ def test_deliver_wake_retries_429_then_succeeds(monkeypatch):
 
 def test_persist_delegation_delivery_appends_delivery_row(tmp_path):
     """#85957: the delegation completion lands in the session transcript as a
-    display_kind=async_delegation_complete delivery row (real SessionDB), and
+    display_kind=async_delegation_complete delivery row (real store), and
     NO self-post / agent turn is involved."""
     from pathlib import Path
 
     from gateway.wake import persist_delegation_delivery
-    from hermes_state import SessionDB
+    from persistence_assembly import open_persistence, profile_scope
+    from tests.fixtures.storage_read import transcript_rows
+    from tests.fixtures.storage_seed import seed_messages, seed_session
 
-    db = SessionDB(db_path=Path(tmp_path) / "state.db")
+    store = open_persistence(profile_scope(home=Path(tmp_path)))
     sid = "raw-hq-sid"
-    db.create_session(sid, source="api_server")
-    db.append_message(sid, "user", content="please confirm before writing")
-    db.append_message(sid, "assistant", content="awaiting confirmation",
-                      finish_reason="stop")
+    seed_session(store, sid, "api_server")
+    seed_messages(store, sid, {"role": "user", "content": "please confirm before writing"},
+                  {"role": "assistant", "content": "awaiting confirmation",
+                   "finish_reason": "stop"})
 
     class DbAdapter(ApiServerLikeAdapter):
-        def _ensure_session_db(self):
-            return db
+        def _ensure_store(self):
+            return store
+
+        def _store_beside(self, _db):
+            return store
 
     evt = {
         "type": "async_delegation",
@@ -153,12 +216,15 @@ def test_persist_delegation_delivery_appends_delivery_row(tmp_path):
         "results": [{"status": "completed"}, {"status": "failed"}],
         "total_duration_seconds": 12.5,
     }
-    asyncio.run(persist_delegation_delivery(
-        DbAdapter(), text="[ASYNC DELEGATION BATCH COMPLETE — deleg_x]",
-        session_id=sid, evt=evt,
-    ))
+    try:
+        asyncio.run(persist_delegation_delivery(
+            DbAdapter(), text="[ASYNC DELEGATION BATCH COMPLETE — deleg_x]",
+            session_id=sid, evt=evt,
+        ))
+        rows = transcript_rows(store, sid)
+    finally:
+        store.close()
 
-    rows = db.get_messages(sid)
     assert len(rows) == 3
     delivery = rows[-1]
     assert delivery["role"] == "user"
@@ -175,7 +241,7 @@ def test_persist_delegation_delivery_raises_without_db():
     from gateway.wake import persist_delegation_delivery
 
     class NoDbAdapter(ApiServerLikeAdapter):
-        def _ensure_session_db(self):
+        def _ensure_store(self):
             return None
 
     with pytest.raises(RuntimeError, match="SessionDB unavailable"):

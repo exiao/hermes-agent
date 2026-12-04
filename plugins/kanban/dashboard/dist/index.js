@@ -466,10 +466,6 @@
   // standard `drop` event and our `hermes-kanban:drop` event.
   // -------------------------------------------------------------------------
 
-  // Minimum finger travel (px) before a touch becomes a drag. Below this we
-  // leave the gesture to the browser so the card list scrolls normally and a
-  // stationary touch stays a tap (opens the task). Without this gate every
-  // touch preventDefault'd native scroll and fell through to onClick.
   function attachTouchDrag(el, taskId) {
     if (!el) return;
     // A finger drifts a few px on every real tap; without a movement threshold ANY touch
@@ -485,47 +481,30 @@
       let proxy = null;
       let lastTarget = null;
       let dragging = false;
-      let decided = false;
 
-      function startDrag(ev) {
+      function startDrag() {
         dragging = true;
         proxy = el.cloneNode(true);
         proxy.classList.add("hermes-kanban-touch-proxy");
+        document.body.appendChild(proxy);
         proxy.style.position = "fixed";
         proxy.style.pointerEvents = "none";
         proxy.style.opacity = "0.85";
         proxy.style.zIndex = "9999";
         proxy.style.width = `${el.offsetWidth}px`;
-        proxy.style.left = `${ev.clientX - el.offsetWidth / 2}px`;
-        proxy.style.top = `${ev.clientY - 24}px`;
-        document.body.appendChild(proxy);
+        proxy.style.left = `${startX - el.offsetWidth / 2}px`;
+        proxy.style.top = `${startY - 24}px`;
       }
 
       function move(ev) {
         if (!dragging) {
-          const dx = Math.abs(ev.clientX - startX);
-          const dy = Math.abs(ev.clientY - startY);
-          // Still in the dead zone: wait for the finger to clear the
-          // threshold before claiming the gesture, so vertical scrolling
-          // and taps still reach the browser.
-          if (dx < DRAG_THRESHOLD_PX && dy < DRAG_THRESHOLD_PX) {
-            return;
-          }
-          // Threshold cleared. Decide intent once: a vertical-dominant flick
-          // is the column scrolling, so bow out and hand the gesture back to
-          // the browser. Only a horizontal-dominant drag becomes a card drag.
-          if (!decided) {
-            decided = true;
-            if (dy > dx) {
-              document.removeEventListener("pointermove", move);
-              document.removeEventListener("pointerup", up);
-              document.removeEventListener("pointercancel", up);
-              return;
-            }
-          }
-          startDrag(ev);
+          const dx = ev.clientX - startX;
+          const dy = ev.clientY - startY;
+          if (Math.hypot(dx, dy) < DRAG_THRESHOLD_PX) return;
+          startDrag();
         }
-        // From here on we own the gesture; stop the page from scrolling.
+        // Only now, once a drag is actually underway, does it claim the gesture — a stationary
+        // tap never reaches preventDefault() and its click event fires normally.
         ev.preventDefault();
         proxy.style.left = `${ev.clientX - proxy.offsetWidth / 2}px`;
         proxy.style.top = `${ev.clientY - 24}px`;
@@ -545,21 +524,7 @@
         document.removeEventListener("pointermove", move);
         document.removeEventListener("pointerup", up);
         document.removeEventListener("pointercancel", up);
-        if (!dragging) return; // Was a tap/scroll — let the click through.
-        // A real drag happened: swallow the synthetic click so the card's
-        // onClick doesn't open the task modal on release. The synthetic click
-        // only fires when the gesture ends over the card; if the drag ends
-        // elsewhere no click comes, so schedule a next-tick cleanup to avoid
-        // leaving a dangling listener that would eat the next genuine tap.
-        function suppressClick(ce) {
-          ce.stopPropagation();
-          ce.preventDefault();
-          el.removeEventListener("click", suppressClick, true);
-        }
-        el.addEventListener("click", suppressClick, true);
-        setTimeout(function () {
-          el.removeEventListener("click", suppressClick, true);
-        }, 0);
+        if (!dragging) return;
         if (lastTarget) {
           lastTarget.classList.remove("hermes-kanban-column--drop");
           const status = lastTarget.getAttribute("data-kanban-column");
@@ -576,9 +541,9 @@
             }));
           }
         }
-        if (proxy) proxy.remove();
+        proxy.remove();
       }
-      document.addEventListener("pointermove", move, { passive: false });
+      document.addEventListener("pointermove", move);
       document.addEventListener("pointerup", up);
       document.addEventListener("pointercancel", up);
     }
@@ -684,11 +649,6 @@
     const [search, setSearch] = useState("");
     const [laneByProfile, setLaneByProfile] = useState(true);
     const [configApplied, setConfigApplied] = useState(false);
-    // Bounded window for the (append-only, unbounded) done/archived columns.
-    // null => server default (DONE_LIMIT_DEFAULT = 50). The "load more" /
-    // "load all" affordance on the done column bumps this; the rest of the
-    // board (live columns) is always returned in full regardless.
-    const [doneLimit, setDoneLimit] = useState(null);
 
     const [selectedTaskId, setSelectedTaskId] = useState(null);
     const [selectedIds, setSelectedIds] = useState(() => new Set());
@@ -728,12 +688,7 @@
     const loadBoard = useCallback(() => {
       const qs = new URLSearchParams();
       if (tenantFilter) qs.set("tenant", tenantFilter);
-      if (assigneeFilter) qs.set("assignee", assigneeFilter);
       if (includeArchived) qs.set("include_archived", "true");
-      // A bumped doneLimit fetches more (or all) of the done/archived tail;
-      // unset leaves the server default in place. A very large value acts as
-      // "load all" (the server clamps to its DONE_LIMIT_MAX ceiling).
-      if (doneLimit != null) qs.set("done_limit", String(doneLimit));
       const url = qs.toString() ? `${API}/board?${qs}` : `${API}/board`;
       return SDK.fetchJSON(withBoard(url, board))
         .then(function (data) {
@@ -745,17 +700,7 @@
           setError(String(err && err.message ? err.message : err));
         })
         .finally(function () { setLoading(false); });
-    }, [tenantFilter, assigneeFilter, includeArchived, doneLimit, board]);
-
-    // Expand the done/archived window on demand. Passing no arg ("load all")
-    // bumps past the current total so the server returns the full tail (up
-    // to its hard ceiling); a number sets an explicit larger window.
-    const loadMoreDone = useCallback(function (next) {
-      setDoneLimit(function (cur) {
-        if (typeof next === "number") return next;
-        return 100000;  // "load all" — server clamps to DONE_LIMIT_MAX
-      });
-    }, []);
+    }, [tenantFilter, includeArchived, board]);
 
     // --- load list of boards for the switcher ------------------------------
     const loadBoardList = useCallback(function () {
@@ -1230,9 +1175,6 @@
       setTenantFilter("");
       setAssigneeFilter("");
       setIncludeArchived(false);
-      // Reset the done window too: a "Load all" on the previous board must not
-      // force the new board to ship its whole completed history on first paint.
-      setDoneLimit(null);
       clearSelected();
     }, [board, clearSelected]);
 
@@ -1414,7 +1356,6 @@
           onDeleteSelected: deleteSelected,
           onOpen: setSelectedTaskId,
           onCreate: createTask,
-          onLoadMoreDone: loadMoreDone,
           allTasks: boardData.columns.reduce(function (acc, c) { return acc.concat(c.tasks); }, []),
         }),
         selectedTaskId ? h(TaskDrawer, {
@@ -2995,7 +2936,6 @@
           onMoveSelected: props.onMoveSelected,
           onOpen: props.onOpen,
           onCreate: props.onCreate,
-          onLoadMoreDone: props.onLoadMoreDone,
           allTasks: props.allTasks,
         });
       }),
@@ -3150,28 +3090,6 @@
                 });
               }),
       ),
-      // Windowed terminal columns (done/archived) carry total + has_more.
-      // When the returned tail is partial, offer a "load all" affordance so
-      // older completed cards stay reachable on demand without shipping the
-      // whole history on first paint. Live columns omit has_more entirely.
-      props.column.has_more
-        ? h("div", { className: "hermes-kanban-column-footer" },
-            h("span", { className: "hermes-kanban-column-footer-count" },
-              tx(t, "showingNofM", "showing {n} of {m}", {
-                n: props.column.tasks.length,
-                m: props.column.total,
-              })),
-            props.onLoadMoreDone
-              ? h("button", {
-                  type: "button",
-                  className: "hermes-kanban-column-loadmore",
-                  title: tx(t, "loadAllDoneHelp",
-                    "Fetch the rest of this column's completed history"),
-                  onClick: function () { props.onLoadMoreDone(); },
-                }, tx(t, "loadAllDone", "Load all"))
-              : null,
-          )
-        : null,
     );
   }
 

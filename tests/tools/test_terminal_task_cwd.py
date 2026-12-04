@@ -118,8 +118,11 @@ def test_explicit_workdir_does_not_persist_into_session_cwd(monkeypatch):
     assert all(cwd != "/one/off/dir" for _, cwd in recorded), recorded
 
 
-def test_background_command_prefers_recorded_session_cwd_over_init_time_cwd(monkeypatch):
+def test_background_command_prefers_recorded_session_cwd_over_init_time_cwd(monkeypatch, tmp_path):
     """Background process launches must also use the recorded session cwd."""
+    # Fork: a local session record that no longer exists is dropped, so record a real dir.
+    live = tmp_path / "live"
+    live.mkdir()
 
     class FakeEnv:
         env = {}
@@ -134,7 +137,7 @@ def test_background_command_prefers_recorded_session_cwd_over_init_time_cwd(monk
             self.calls.append(kwargs)
             return SimpleNamespace(id="proc_test", pid=1234)
 
-    import tools.process_registry as process_registry_mod
+    import terminal_backends.process_registry as process_registry_mod
 
     registry = FakeRegistry()
     task_id = "session-live-cwd-bg"
@@ -151,7 +154,7 @@ def test_background_command_prefers_recorded_session_cwd_over_init_time_cwd(monk
         lambda command, env_type, **kwargs: {"approved": True},
     )
     monkeypatch.setattr(process_registry_mod, "process_registry", registry)
-    terminal_tool.record_session_cwd(task_id, "/workspace/live")
+    terminal_tool.record_session_cwd(task_id, str(live))
 
     result = json.loads(
         terminal_tool.terminal_tool(
@@ -166,7 +169,7 @@ def test_background_command_prefers_recorded_session_cwd_over_init_time_cwd(monk
     # (it doesn't propagate to tool-worker threads), so process.kill / stop can
     # still find and terminate this background process.
     assert len(registry.calls) == 1
-    assert registry.calls[0]["cwd"] == "/workspace/live"
+    assert registry.calls[0]["cwd"] == str(live)
     assert registry.calls[0]["session_key"] == task_id
 
 
@@ -189,8 +192,8 @@ def test_host_local_background_command_bypasses_configured_backend(tmp_path, mon
             calls.append(("configured", kwargs))
             raise AssertionError("host-local command reached configured backend")
 
-    import tools.process_registry as process_registry_mod
-    from tools import self_repo_guard
+    import terminal_backends.process_registry as process_registry_mod
+    from approval.detection import self_repo_guard
 
     task_id = "bot-delivery"
     monkeypatch.setattr(

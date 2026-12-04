@@ -52,8 +52,12 @@ class TestNativeAdapterWithoutProfileConfig:
             return future
 
         router = MagicMock()
+        self.sent_transports = []
 
-        async def _deliver_to_platform(target, content, metadata):
+        async def _deliver_to_platform(target, content, metadata, transport=None):
+            # The cron live lane hands over its already-authorized transport
+            # (#115656); record it so tests can prove the shared adapter served.
+            self.sent_transports.append(transport)
             return {"success": True, "raw_response": None}
 
         router._deliver_to_platform = _deliver_to_platform
@@ -76,11 +80,22 @@ class TestNativeAdapterWithoutProfileConfig:
     def test_live_shared_native_adapter_with_disabled_profile_config_delivers(self, monkeypatch):
         """A routed secondary may disable its duplicate while using the shared adapter."""
         _clear_home_env(monkeypatch)
-        result = self._run(
-            {Platform.SIGNAL: AsyncMock()},
-            self._config({Platform.SIGNAL: PlatformConfig(enabled=False)}),
-        )
+        shared_adapter = AsyncMock()
+        with patch(
+            "gateway.outbound.send._send_to_platform",
+            new=AsyncMock(side_effect=AssertionError("must not fall back to standalone")),
+        ) as standalone:
+            result = self._run(
+                {Platform.SIGNAL: shared_adapter},
+                self._config({Platform.SIGNAL: PlatformConfig(enabled=False)}),
+            )
         assert result is None  # None == delivered without errors
+        standalone.assert_not_awaited()
+        assert len(self.sent_transports) == 1
+        transport = self.sent_transports[0]
+        assert transport is not None
+        assert transport.adapter is shared_adapter
+        assert not transport.is_relay
 
     def test_explicitly_disabled_native_adapter_still_rejected(self, monkeypatch):
         """An explicit ``enabled: false`` block with NO live adapter must still
@@ -104,7 +119,7 @@ class TestNativeAdapterWithoutProfileConfig:
         """An enabled target without a live transport is not a config failure."""
         _clear_home_env(monkeypatch)
         with patch(
-            "tools.send_message_tool._send_to_platform",
+            "gateway.outbound.send._send_to_platform",
             new=AsyncMock(return_value={"success": True}),
         ) as send_mock, caplog.at_level(logging.INFO, logger="cron.scheduler"):
             result = self._run(

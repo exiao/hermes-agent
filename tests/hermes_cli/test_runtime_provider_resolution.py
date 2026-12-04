@@ -140,7 +140,12 @@ def test_resolve_runtime_provider_nous_pool_uses_env_base_url_override(monkeypat
 
 
 
-def test_resolve_runtime_provider_anthropic_pool_respects_config_base_url(monkeypatch):
+@pytest.mark.parametrize("proxy_url", ["https://proxy.example.com/anthropic", "http://127.0.0.1:18801"])
+def test_resolve_runtime_provider_anthropic_pool_respects_config_base_url(monkeypatch, proxy_url):
+    """``providers.anthropic.base_url`` (how a local Anthropic billing proxy is configured) owns the
+    ``anthropic`` route as the user's named entry (custom:anthropic, upstream #151775): the turn runs
+    on the proxy with the entry's own key, never the built-in pool's token, and keeps the native
+    Messages wire even on a loopback URL that URL detection alone would send chat_completions."""
     class _Entry:
         access_token = "pool-token"
         source = "manual"
@@ -153,7 +158,6 @@ def test_resolve_runtime_provider_anthropic_pool_respects_config_base_url(monkey
         def select(self, **_kwargs):
             return _Entry()
 
-    monkeypatch.setattr(rp, "resolve_provider", lambda *a, **k: "anthropic")
     monkeypatch.setattr(
         rp,
         "load_config",
@@ -164,20 +168,57 @@ def test_resolve_runtime_provider_anthropic_pool_respects_config_base_url(monkey
             },
             "providers": {
                 "anthropic": {
-                    "base_url": "https://proxy.example.com/anthropic",
+                    "base_url": proxy_url,
+                    "api_key": "proxy-inbound-key-0123456789",
                 }
             },
         },
     )
     monkeypatch.setattr(rp, "load_pool", lambda provider: _Pool())
 
-    resolved = rp.resolve_runtime_provider(requested="anthropic")
+    for requested in ("anthropic", None):
+        resolved = rp.resolve_runtime_provider(requested=requested)
 
-    assert resolved["provider"] == "anthropic"
-    assert resolved["api_mode"] == "anthropic_messages"
-    assert resolved["api_key"] == "pool-token"
-    assert resolved["base_url"] == "https://proxy.example.com/anthropic"
-    assert resolved["base_url_from_provider_config"] is True
+        assert resolved["api_mode"] == "anthropic_messages"
+        assert resolved["base_url"].rstrip("/") == proxy_url
+        assert resolved["api_key"] == "proxy-inbound-key-0123456789"
+        assert resolved["api_key"] != "pool-token"
+
+
+def test_codex_proxy_entry_keeps_responses_wire(monkeypatch):
+    """``providers.openai-codex.base_url`` (a local Codex proxy) keeps the Responses wire on the
+    entry's own route; URL detection alone would send a loopback URL chat_completions."""
+    monkeypatch.setattr(
+        rp,
+        "load_config",
+        lambda: {
+            "model": {"provider": "anthropic", "default": "claude-opus-4-6"},
+            "providers": {"openai-codex": {"base_url": "http://127.0.0.1:10100/v1"}},
+        },
+    )
+    monkeypatch.setattr(rp, "load_pool", lambda provider: None)
+
+    resolved = rp.resolve_runtime_provider(requested="openai-codex")
+
+    assert resolved["api_mode"] == "codex_responses"
+    assert resolved["base_url"].rstrip("/") == "http://127.0.0.1:10100/v1"
+
+
+def test_anthropic_named_entry_explicit_transport_still_wins(monkeypatch):
+    """The Messages default applies only when the entry names no transport of its own."""
+    monkeypatch.setattr(
+        rp,
+        "load_config",
+        lambda: {
+            "model": {"provider": "anthropic", "default": "claude-opus-4-6"},
+            "providers": {"anthropic": {"base_url": "http://127.0.0.1:18801/v1",
+                                        "api_key": "proxy-inbound-key-0123456789",
+                                        "transport": "openai_chat"}},
+        },
+    )
+    resolved = rp.resolve_runtime_provider(requested="anthropic")
+    assert resolved["api_mode"] == "chat_completions"
+    assert resolved["base_url"].rstrip("/") == "http://127.0.0.1:18801/v1"
 
 
 def test_resolve_runtime_provider_anthropic_falls_back_to_env_base_url(monkeypatch):
@@ -290,22 +331,13 @@ def test_resolve_runtime_provider_anthropic_ignores_stale_aggregator_base_url(mo
 
 def test_resolve_runtime_provider_anthropic_keeps_azure_base_url(monkeypatch):
     """Azure Foundry Anthropic endpoints are not anthropic.com hosts but are a
-    legitimate override — they must survive the stale-URL guard."""
+    legitimate override — they must survive the stale-URL guard.
 
-    class _Entry:
-        access_token = "pool-token"
-        source = "manual"
-        base_url = "https://api.anthropic.com"
-
-    class _Pool:
-        def has_credentials(self):
-            return True
-
-        def select(self, **_kwargs):
-            return _Entry()
-
+    Upstream (#154242) never lets an api.anthropic.com pool row serve a Foundry
+    URL, so the Foundry key (AZURE_ANTHROPIC_KEY) answers here, not the pool."""
     monkeypatch.setattr(rp, "resolve_provider", lambda *a, **k: "anthropic")
-    monkeypatch.setattr(rp, "load_pool", lambda provider: _Pool())
+    monkeypatch.setattr(rp, "load_pool", lambda provider: None)
+    monkeypatch.setenv("AZURE_ANTHROPIC_KEY", "azure-key")
     monkeypatch.setattr(
         rp,
         "_get_model_config",
@@ -314,6 +346,7 @@ def test_resolve_runtime_provider_anthropic_keeps_azure_base_url(monkeypatch):
 
     resolved = rp.resolve_runtime_provider(requested="anthropic")
     assert resolved["base_url"] == "https://myhost.azure.com/anthropic"
+    assert resolved["api_key"] == "azure-key"
 
 
 
@@ -409,6 +442,8 @@ def test_resolve_runtime_provider_codex(monkeypatch):
 
 
 def test_resolve_runtime_provider_qwen_oauth(monkeypatch):
+    # Hermetic: the qwen pool seeds from ~/.qwen/oauth_creds.json under the real HOME (tests keep it).
+    monkeypatch.setattr(rp, "load_pool", lambda provider: None)
     monkeypatch.setattr(rp, "resolve_provider", lambda *a, **k: "qwen-oauth")
     monkeypatch.setattr(
         rp,
@@ -649,6 +684,8 @@ def test_qwen_oauth_auto_fallthrough_on_auth_failure(monkeypatch):
     """When requested_provider is 'auto' and Qwen creds fail, fall through."""
     from hermes_cli.auth import AuthError
 
+    # Hermetic: the qwen pool seeds from ~/.qwen/oauth_creds.json under the real HOME (tests keep it).
+    monkeypatch.setattr(rp, "load_pool", lambda provider: None)
     monkeypatch.setattr(rp, "resolve_provider", lambda *a, **k: "qwen-oauth")
     monkeypatch.setattr(
         rp,

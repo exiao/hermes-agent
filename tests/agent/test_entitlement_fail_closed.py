@@ -16,8 +16,8 @@ _TEST_KEY = "test-" + "key-12345678"
 
 def _make_agent(fallback_model=None):
     with (
-        patch("model_tools.get_tool_definitions", return_value=[]),
-        patch("model_tools.check_toolset_requirements", return_value={}),
+        patch("tools.schemas.get_tool_definitions", return_value=[]),
+        patch("tools.schemas.check_toolset_requirements", return_value={}),
         patch("agent.process_bootstrap.OpenAI"),
         patch("agent.context_compressor.get_model_context_length", return_value=200_000),
         patch("agent.anthropic_adapter.build_anthropic_client", return_value=MagicMock()),
@@ -73,6 +73,7 @@ def test_restore_primary_runtime_is_gated_on_rejected_primary_slug():
 
     def _run(rejected_slug):
         agent = _make_agent(fallback_model={"provider": "zai", "model": "glm-5.2"})
+        agent._announce_fallback = True  # fork: live switch notice, so a restore is announced
         agent._primary_runtime["model"], agent._primary_runtime["provider"] = "gpt-5.6-sol", "openai-codex"
         agent._entitlement_rejected_models = {("openai-codex", rejected_slug)}
         with patch("agent.auxiliary_client.resolve_provider_client", return_value=(fb_client, None)):

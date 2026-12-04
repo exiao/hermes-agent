@@ -181,8 +181,7 @@ def _insert_decomposed_child(
     ``<repo>/.worktrees/<child-id>`` per child from the board anchor.
     """
     from hermes_cli.kanban_db import (
-        _new_task_id, _canonical_assignee, _append_event, _strip_workspace_scheme, _board_meta_for,
-        _worktree_path_resolvable, _is_spec_less, _default_assignee, _default_max_runtime_seconds,
+        _new_task_id, _canonical_assignee, _append_event,
     )
 
     root_ws_kind = root_row["workspace_kind"] or "scratch"
@@ -195,38 +194,17 @@ def _insert_decomposed_child(
         child_ws_path = root_row["workspace_path"]
     else:
         child_ws_path = None
-    # Fork: heal a ``dir:``/``worktree:`` scheme prefix, resolve a blank persistent path from the
-    # board default (worktrees stay NULL so dispatch makes a per-child checkout), and refuse an
-    # unresolvable path at decompose time instead of at dispatch.
-    child_ws_kind, child_ws_path = _strip_workspace_scheme(child_ws_kind, child_ws_path)
-    child_ws_kind = child_ws_kind or "scratch"
-    if child_ws_kind in {"dir", "worktree"} and not child_ws_path:
-        board_default = _board_meta_for(None).get("default_workdir")
-        if child_ws_kind == "dir" and board_default:
-            child_ws_path = str(board_default)
-        elif not (child_ws_kind == "worktree" and board_default):
-            raise ValueError(
-                f"decompose child {child.get('title')!r}: workspace_kind={child_ws_kind!r} "
-                "requires a resolvable workspace_path or board default_workdir")
-    if child_ws_kind == "worktree" and child_ws_path and not _worktree_path_resolvable(child_ws_path):
-        raise ValueError(
-            f"decompose child {child.get('title')!r}: path {child_ws_path!r} is not inside a git repo")
     new_id = _new_task_id()
     body = child.get("body")
-    assignee = _canonical_assignee(child.get("assignee"))
-    # Fork: a spec-less child goes to triage, not the dispatch queue.
-    child_status = (
-        "triage" if _is_spec_less(child["title"], body, assignee or _default_assignee()) else "todo")
     conn.execute(
         "INSERT INTO tasks "
         "(id, title, body, assignee, status, workspace_kind, "
-        " workspace_path, tenant, created_at, created_by, max_runtime_seconds) "
-        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        " workspace_path, tenant, created_at, created_by) "
+        "VALUES (?, ?, ?, ?, 'todo', ?, ?, ?, ?, ?)",
         (
             new_id, child["title"].strip(), body if isinstance(body, str) else None,
-            assignee, child_status, child_ws_kind, child_ws_path,
+            _canonical_assignee(child.get("assignee")), child_ws_kind, child_ws_path,
             root_row["tenant"], now, (author or "decomposer"),
-            _default_max_runtime_seconds(),
         ),
     )
     _append_event(

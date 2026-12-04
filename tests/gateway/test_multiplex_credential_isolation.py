@@ -39,14 +39,14 @@ class TestRuntimeProviderUsesScope:
             ss.reset_secret_scope(tok_b)
 
     def test_getenv_fails_closed_unscoped(self, monkeypatch):
-        from hermes_cli.runtime_provider import _getenv
+        from agent.secret_scope import get_secret_str as _getenv
         monkeypatch.setenv("OPENROUTER_API_KEY", "sk-leak")
         ss.set_multiplex_active(True)
         with pytest.raises(ss.UnscopedSecretError):
             _getenv("OPENROUTER_API_KEY")
 
     def test_getenv_global_var_still_reads_environ(self, monkeypatch):
-        from hermes_cli.runtime_provider import _getenv
+        from agent.secret_scope import get_secret_str as _getenv
         monkeypatch.setenv("HERMES_MAX_ITERATIONS", "42")
         ss.set_multiplex_active(True)
         # global var: no scope needed, no raise
@@ -57,7 +57,7 @@ class TestMcpInterpolationUsesScope:
     """MCP config ${VAR} interpolation resolves through the secret scope."""
 
     def test_interpolation_reads_scope(self, monkeypatch):
-        from tools.mcp_tool_config import _interpolate_env_vars
+        from tools.mcp.config import _interpolate_env_vars
         monkeypatch.setenv("MY_MCP_TOKEN", "global-token")
         ss.set_multiplex_active(True)
         tok = ss.set_secret_scope({"MY_MCP_TOKEN": "profile-token"})
@@ -68,13 +68,13 @@ class TestMcpInterpolationUsesScope:
             ss.reset_secret_scope(tok)
 
     def test_interpolation_unset_keeps_placeholder(self, monkeypatch):
-        from tools.mcp_tool_config import _interpolate_env_vars
+        from tools.mcp.config import _interpolate_env_vars
         monkeypatch.delenv("UNSET_MCP_VAR", raising=False)
         # multiplex off: unset var keeps literal placeholder (legacy behavior)
         assert _interpolate_env_vars("${UNSET_MCP_VAR}") == "${UNSET_MCP_VAR}"
 
     def test_interpolation_off_reads_environ(self, monkeypatch):
-        from tools.mcp_tool_config import _interpolate_env_vars
+        from tools.mcp.config import _interpolate_env_vars
         monkeypatch.setenv("MY_MCP_TOKEN", "env-token")
         # multiplex off: legacy os.environ resolution
         assert _interpolate_env_vars("${MY_MCP_TOKEN}") == "env-token"
@@ -176,7 +176,7 @@ class TestProfilePathResolutionUnderMultiplexScope:
 
         from gateway.run import _profile_runtime_scope
         from hermes_constants import get_hermes_home
-        from tools.thread_context import propagate_context_to_thread
+        from tools.context import propagate_context_to_thread
 
         _prof_a, prof_b = self._profiles(tmp_path)
         seen = {}
@@ -293,7 +293,7 @@ class TestModelSwitchPersistScopedToSourceProfile:
     """
 
     def test_persist_writes_source_profile_not_default(self, tmp_path):
-        import yaml
+        import hermes_yaml as yaml
 
         from gateway.run import _profile_runtime_scope
         from hermes_cli.config import save_config
@@ -345,7 +345,7 @@ class TestModelSwitchPersistScopedToSourceProfile:
         `_profile_runtime_scope`, so `_load_gateway_config` (via get_hermes_home)
         reads the requesting profile.
         """
-        import yaml
+        import hermes_yaml as yaml
 
         from gateway.run import _profile_runtime_scope, _load_gateway_config
 
@@ -398,7 +398,7 @@ class TestModelSwitchPersistScopedToSourceProfile:
         because the default profile's persist-on decision leaked in. Resolving it
         inside ``_profile_runtime_scope`` reads the requesting profile's value.
         """
-        import yaml
+        import hermes_yaml as yaml
 
         from gateway.run import _profile_runtime_scope
         from hermes_cli.model_switch import resolve_persist_behavior
@@ -979,46 +979,6 @@ class TestOpenAIDiscoveryUsesScope:
 
         assert seen.get("api_key") == "sk-profileB"
 
-    def test_discovery_resolves_profile_onepassword_reference(
-        self, monkeypatch, tmp_path
-    ):
-        """The gateway-built scope must not pass a raw op:// ref to /models."""
-        profile = tmp_path / "profiles" / "profileB"
-        profile.mkdir(parents=True)
-        (profile / ".env").write_text(
-            "OPENAI_API_KEY=op://Private/ProfileB/key\n", encoding="utf-8"
-        )
-        (profile / ".op.env").write_text(
-            "OP_SERVICE_ACCOUNT_TOKEN=ops-profileB\n"
-            "OP_CONNECT_HOST=https://connect.profileb.test\n"
-            "OP_CONNECT_TOKEN=connect-profileB\n",
-            encoding="utf-8",
-        )
-
-        def _fake_fetch(**kwargs):
-            assert kwargs["token_value"] == "ops-profileB"
-            assert kwargs["include_process_auth"] is False
-            assert kwargs["auth_env"] == {
-                "OP_CONNECT_HOST": "https://connect.profileb.test",
-                "OP_CONNECT_TOKEN": "connect-profileB",
-            }
-            assert kwargs["home_path"] == profile
-            return {"OPENAI_API_KEY": "  sk-profileB-resolved  "}, []
-
-        monkeypatch.setattr(
-            "agent.secret_sources.onepassword.fetch_onepassword_secrets",
-            _fake_fetch,
-        )
-        monkeypatch.delenv("OPENAI_API_KEY", raising=False)
-        ss.set_multiplex_active(True)
-
-        tok = ss.set_secret_scope(ss.build_profile_secret_scope(profile))
-        try:
-            seen = self._capture_discovery_key(monkeypatch)
-        finally:
-            ss.reset_secret_scope(tok)
-
-        assert seen.get("api_key") == "sk-profileB-resolved"
 
     def test_discovery_single_profile_reads_environ(self, monkeypatch):
         """Multiplex off, no scope (CLI/TUI): discovery falls back to
