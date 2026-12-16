@@ -808,6 +808,8 @@ class GatewayBusySessionMixin:
         to *event*, so the reply must quote it (#115001). Both redirect entry points (busy
         interrupt mode and the priority path) go through here.
         """
+        from gateway.run import format_reply_pointer  # a quote-reply keeps the message it quotes
+        text = format_reply_pointer(event, text)
         if not self._try_agent_verb(running_agent, "redirect", text, session_key, event=event):
             return False
         turn = self._fold_into_running_turn(running_agent, session_key, event)
