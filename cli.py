@@ -340,8 +340,6 @@ _project_env = Path(project_root_str()) / '.env'
 load_hermes_dotenv(hermes_home=_hermes_home, project_env=_project_env)
 
 
-# The extracted config loader reads this facade mapping at call time.
-_TERMINAL_ENV_MAPPINGS["container_idle_timeout"] = "TERMINAL_CONTAINER_IDLE_TIMEOUT"
 CLI_CONFIG = load_cli_config()
 
 
