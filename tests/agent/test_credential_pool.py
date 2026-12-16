@@ -1113,7 +1113,8 @@ def test_load_pool_does_not_read_claude_code_when_suppressed(tmp_path, monkeypat
         lambda provider: provider == "anthropic",
     )
 
-    from agent.credential_pool import PooledCredential, _seed_from_singletons
+    from agent.credential_pool import PooledCredential
+    from agent.credential_pool.seeding import _seed_from_singletons
 
     entries: list[PooledCredential] = []
     # _seed_from_singletons builds the (source, reader) list and, before this
@@ -1303,15 +1304,15 @@ def test_least_used_strategy_selects_lowest_count(tmp_path, monkeypatch):
     """least_used strategy should select the credential with the lowest request_count."""
     monkeypatch.setenv("HERMES_HOME", str(tmp_path / "hermes"))
     monkeypatch.setattr(
-        "agent.credential_pool.get_pool_strategy",
+        "agent.credential_pool.pool.get_pool_strategy",
         lambda _provider: "least_used",
     )
     monkeypatch.setattr(
-        "agent.credential_pool._seed_from_singletons",
+        "agent.credential_pool.seeding._seed_from_singletons",
         lambda provider, entries: (False, set()),
     )
     monkeypatch.setattr(
-        "agent.credential_pool._seed_from_env",
+        "agent.credential_pool.seeding._seed_from_env",
         lambda provider, entries: (False, set()),
     )
     _write_auth_store(

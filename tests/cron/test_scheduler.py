@@ -1361,7 +1361,7 @@ class TestRunJobConfigEnvVarExpansion:
              patch("persistence_assembly.open_persistence", return_value=fake_db), \
              patch("hermes_cli.runtime_provider.resolve_runtime_provider",
                    side_effect=resolve_runtime), \
-             patch("tools.mcp.discovery.discover_mcp_tools", return_value=[]), \
+             patch("tools.mcp.manager.discover_mcp_tools", return_value=[]), \
              patch("run_agent.AIAgent") as mock_agent_cls:
             mock_agent = MagicMock()
             mock_agent.run_conversation.return_value = {"final_response": "ok"}
@@ -1413,7 +1413,7 @@ class TestRunJobConfigEnvVarExpansion:
              patch("persistence_assembly.open_persistence", return_value=fake_db), \
              patch("hermes_cli.runtime_provider.resolve_runtime_provider",
                    side_effect=resolve_runtime), \
-             patch("tools.mcp.discovery.discover_mcp_tools", return_value=[]), \
+             patch("tools.mcp.manager.discover_mcp_tools", return_value=[]), \
              patch("run_agent.AIAgent") as mock_agent_cls:
             mock_agent = MagicMock()
             mock_agent.run_conversation.return_value = {"final_response": "ok"}
