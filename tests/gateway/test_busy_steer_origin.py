@@ -116,5 +116,6 @@ async def test_busy_quote_reply_keeps_the_quoted_message(route):
         await runner._hm_busy_interrupt(event, source, receiver, "key")
     else:
         await runner._resolve_busy_steer_or_redirect(event, "key", "interrupt" if route == "redirect" else "steer", receiver)
-    assert "Merge PR 923 and deploy it" in receiver.payload
+    assert receiver.payload.count("Merge PR 923 and deploy it") == 1
+    assert receiver.payload.index("Merge PR 923 and deploy it") < receiver.payload.index("this i mean")
     assert receiver.payload.endswith("this i mean")
