@@ -758,7 +758,9 @@ class GatewayInboundMixin(
 
     def _hm_busy_steer(self, event: MessageEvent, running_agent: Any, _quick_key: str) -> None:
         """Steer mode: inject text mid-run via ``agent.steer()``, else fall back to queue semantics."""
+        from gateway.run import format_reply_pointer  # a quote-reply keeps the message it quotes
         steer_text = (event.text or "").strip()
+        steer_text = format_reply_pointer(event, steer_text) if steer_text else ""
         steered = False
         if self._hm_text_only(event) and steer_text and hasattr(running_agent, "steer"):
             try:
