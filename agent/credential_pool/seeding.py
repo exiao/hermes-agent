@@ -415,7 +415,17 @@ def _seed_from_singletons(provider: str, entries: list[PooledCredential]) -> tup
 
 
 def get_env_prefer_dotenv(key: str) -> str:
-    """``hermes_cli.config.get_env_value_prefer_dotenv`` as a stripped ``str``."""
+    """``hermes_cli.config.get_env_value_prefer_dotenv`` as a stripped ``str``.
+
+    Under gateway profile multiplexing a secret scope is installed and is
+    authoritative: ``.env`` / os.environ resolve the DEFAULT profile's values
+    (or raw ``op://`` refs / stale plaintext), which must never seed and then
+    persist into the requesting profile's pool. A scoped miss stays a miss.
+    """
+    from agent.secret_scope import current_secret_scope, get_secret
+
+    if current_secret_scope() is not None:
+        return (get_secret(key, "") or "").strip()
     return (get_env_value_prefer_dotenv(key) or "").strip()
 
 

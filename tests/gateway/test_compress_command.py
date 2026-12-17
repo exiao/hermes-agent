@@ -224,13 +224,18 @@ async def test_compress_command_passes_session_db_and_persists_rotated_session()
     # compression messages from source-filtered SessionDB searches).
     assert mock_agent_cls.call_args.kwargs["platform"] == "telegram"
     assert mock_agent_cls.call_args.kwargs["chat_id"] == "c1"
-    runner.session_store._save.assert_called_once()
     # The rotated child is made durable (rewritten unless already published) before the repoint.
     runner.session_store.persist_rotated_compression_child.assert_called_once_with(
         "sess-1", "sess-2", compressed
     )
+    # The repoint is persisted: upstream replaced the explicit _save() with adopt_compression_child,
+    # a lock-held compare-and-swap that also writes the routing snapshot.
+    runner.session_store.adopt_compression_child.assert_called_once_with(
+        build_session_key(_make_source()), "sess-1", "sess-2"
+    )
     runner.session_store.update_session.assert_called_once_with(
-        build_session_key(_make_source()), last_prompt_tokens=0
+        build_session_key(_make_source()), last_prompt_tokens=0, touch_activity=True,
+        expected_session_id="sess-2",
     )
     agent_instance.shutdown_memory_provider.assert_called_once()
     agent_instance.close.assert_called_once()

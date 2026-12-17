@@ -715,6 +715,11 @@ class TestWireInvariant:
         compressor._last_summary_auth_failure = False
         compressor._last_aux_model_failure_model = None
         compressor._last_aux_model_failure_error = None
+        # Pin the mock on the agent's own route: the fork's per-turn _sync_compressor_runtime would
+        # otherwise see a MagicMock model as a model switch and re-probe the context window
+        # (an extra /api/show POST that consumes a queued mock response).
+        for attr in ("model", "provider", "base_url", "api_key", "api_mode"):
+            setattr(compressor, attr, getattr(agent1, attr, "") or "")
 
         def _should_compress(_tokens):
             # Trigger once in post-tool compaction (after iteration 1 ran).

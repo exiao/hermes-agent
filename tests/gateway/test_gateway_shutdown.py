@@ -410,26 +410,28 @@ def test_pid_exists_zombie_via_proc_fallback_returns_false(monkeypatch):
     monkeypatch.setattr(status.os, "name", "posix")
 
     # The stdlib fallback moved to hermes_cli._subprocess_compat.pid_exists_stdlib, which reads
-    # /proc/<pid>/stat field 3 through ``open`` (``ps`` without /proc).
-    import io
+    # /proc/<pid>/stat field 3 via ``Path.read_bytes`` (``ps`` without /proc). Upstream probes
+    # ``os.kill(pid, 0)`` first (a gone PID skips the zombie probe) and then checks the zombie state.
+    from pathlib import Path
     from hermes_cli import _subprocess_compat as compat
 
-    fake_stat = "4242 (defunct) Z 1 0 0 0 -1 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0"
-    real_open = builtins.open
+    fake_stat = b"4242 (defunct) Z 1 0 0 0 -1 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0"
+    real_read_bytes = Path.read_bytes
 
-    def _fake_open(path, *a, **k):
-        if str(path) == "/proc/4242/stat":
-            return io.StringIO(fake_stat)
-        return real_open(path, *a, **k)
+    def _fake_read_bytes(self):
+        if str(self) == "/proc/4242/stat":
+            return fake_stat
+        return real_read_bytes(self)
 
-    monkeypatch.setattr(builtins, "open", _fake_open)
+    monkeypatch.setattr(Path, "read_bytes", _fake_read_bytes)
     monkeypatch.setattr(compat, "IS_WINDOWS", False)
 
     kill = MagicMock()
     monkeypatch.setattr(compat.os, "kill", kill)
 
     assert status._pid_exists(4242) is False
-    kill.assert_not_called()
+    # Only the null-signal existence probe may reach the zombie: never a real signal.
+    assert all(c.args == (4242, 0) for c in kill.call_args_list)
 
 
 @pytest.mark.asyncio

@@ -374,16 +374,8 @@ def get_default_hermes_root(home: str | os.PathLike | None = None) -> Path:
     if home is None and _default_hermes_root_memo is not None:
         if _default_hermes_root_memo[:2] == memo_key:
             return _default_hermes_root_memo[2]
-    result = native_home
-    if abs_path is not None:
-        real_path = abs_path.resolve()
-        if abs_path.parent.name == "profiles":
-            result = abs_path.parent.parent.resolve()
-        else:
-            try:
-                real_path.relative_to(native_home.resolve())
-            except ValueError:
-                result = real_path.parent.parent if real_path.parent.name == "profiles" else real_path
+    # Upstream logic keeps the link spelling and the logical profiles/<name> shape.
+    result = _hermes_root_of(native_home, env_path)
     if home is None:
         _default_hermes_root_memo = (*memo_key, result)
     return result

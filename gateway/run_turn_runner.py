@@ -1398,15 +1398,18 @@ class TurnRunner(GatewayTurnProgressMixin, GatewaySessionAgentMixin):
         from gateway.run import _append_missing_auto_media_tags
         from gateway.run_media_append import _collect_auto_append_media_tags
 
-        appended = _append_missing_auto_media_tags(
-            final_response,
-            result.get("messages", []),
-            history_offset=len(agent_history),
-            history_media_paths=history_media_paths,
-        )
-        if appended != final_response or "MEDIA:" not in final_response \
-                or "[[audio_as_voice]]" in final_response:
-            return appended
+        if "MEDIA:" not in final_response:
+            return _append_missing_auto_media_tags(
+                final_response,
+                result.get("messages", []),
+                history_offset=len(agent_history),
+                history_media_paths=history_media_paths,
+            )
+        # The model restated a MEDIA: tag itself: append nothing (an appended TTS tag would carry a
+        # reply-wide [[audio_as_voice]] onto an unrelated restated recording, and after compression an
+        # earlier turn's TTS would be re-sent). Only THIS turn's restated TTS file earns the directive.
+        if "[[audio_as_voice]]" in final_response:
+            return final_response
         tags, has_voice_directive = _collect_auto_append_media_tags(
             result.get("messages", []), history_offset=len(agent_history),
             history_media_paths=history_media_paths)
