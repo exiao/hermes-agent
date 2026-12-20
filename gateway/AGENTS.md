@@ -71,10 +71,6 @@ value goes to DEBUG (HX017).
 without spending an attempt. Long form: `apps/docs/content/en/developer-guide/gateway-internals.md`
 § Background process notifications.
 
-Canonical local CLI/TUI/Desktop sessions admit completion and watch events into the same durable
-FIFO as human input (private launch policy, `internal_notification` display kind); observers never
-own or consume those turns, and an interrupted started turn stays unknown and pauses its followers.
-
 ## `/login` (off-turn, paired DM only)
 
 `GatewayLoginCommandsMixin` refuses outside a real paired DM (ntfy, raft and a2a report `dm` for
