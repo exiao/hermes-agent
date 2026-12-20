@@ -18,6 +18,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from utils import is_truthy_value
+from tools.registry import registry as _tool_registry
 from tools.toolsets import TOOLSETS, get_toolset_names
 
 logger = logging.getLogger(__name__)
@@ -129,10 +130,9 @@ def _resolve_child_toolsets(parent_agent, toolsets, effective_role):
     if parent_enabled is not None:
         parent_toolsets = set(parent_enabled)
     elif parent_agent and hasattr(parent_agent, "valid_tool_names"):
-        from tools.schemas import get_toolset_for_tool
         parent_toolsets = {
             toolset for name in parent_agent.valid_tool_names
-            if (toolset := get_toolset_for_tool(name)) is not None}
+            if (toolset := _tool_registry.get_toolset_for_tool(name)) is not None}
     else:
         parent_toolsets = set(DEFAULT_TOOLSETS)
     canonical = _get_toolset_canonical_map()
