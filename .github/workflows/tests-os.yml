@@ -12,7 +12,7 @@ name: OS-specific tests
 # is where those markers actually execute:
 #
 #   macos    → ``-m platforms``    on blacksmith-12vcpu-macos-latest
-#   windows  → ``-m platforms``    on blacksmith-16vcpu-windows-2025 and windows-latest-16-core-arm
+#   windows  → ``-m platforms``    on blacksmith-16vcpu-windows-2025 and windows-11-arm
 #
 # (tests/conftest.py's ``pytest_collection_modifyitems`` hook skips
 # foreign-OS ``platforms(...)`` markers on each host, so one shared ``-m
@@ -364,7 +364,9 @@ jobs:
     # push, dispatch, and release runs still execute it.
     name: Windows-only tests (arm64)
     if: inputs.windows_arm64
-    runs-on: windows-latest-16-core-arm
+    # Fork: upstream's 16-core arm label is a paid runner this repo does not have, so the job
+    # queued forever. windows-11-arm is GitHub's standard 4-vCPU arm runner.
+    runs-on: windows-11-arm
     timeout-minutes: 60
     steps:
       - name: Checkout code
@@ -429,7 +431,7 @@ jobs:
             -m "platforms and not integration" \
             -v --tb=short
         env:
-          HERMES_TEST_WORKERS: '16'
+          HERMES_TEST_WORKERS: '4'
           OPENROUTER_API_KEY: ''
           OPENAI_API_KEY: ''
           NOUS_API_KEY: ''
