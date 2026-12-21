@@ -121,3 +121,56 @@ prose. On their own they:
 Code belongs in git. Patch notes stay — but now as **reapply guides paired
 with a real commit on `live-config`**. The commit is the source of truth;
 the MD is the human-readable "why" next to it.
+
+## Development Environment
+
+`source ./activate` (`activate.fish`, `activate.ps1`) provisions and activates the PM environment; pick an isolated `HERMES_HOME`/`HERMES_RUNTIME_DIR` first
+(`apps/docs/content/en/reference/package-management.md#developer-workflow`). Tests need the separate test
+environment in `CONTRIBUTING.md`. **`python scripts/check`** (`just check`) runs every blocking
+lint check CI runs, with CI's pinned tools; `--install-hook pre-push` runs it on every push (re-run
+after pulling to refresh the hook). `just` lists every developer command (lefthook calls the same
+recipes); a new command is a `scripts/` file plus a recipe. The `HX0xx`/`PS-P0x` rules and their
+fixes are in `scripts/code_health/config.py`; `# noqa` does not waive a finding,
+`# health: allow <RULE> -- <why>` does.
+
+## Project Structure
+
+The filesystem is canonical. Load-bearing entry points:
+
+```
+hermes-agent/
+├── run_agent.py          # AIAgent facade; the turn loop lives in agent/turn_*.py
+├── cli.py                # HermesCLI (REPL, slash dispatch) + hermes_cli/cli_*_mixin.py
+├── persistence/          # storage interface and its sqlite/ backend
+├── hermes_constants.py   # get_hermes_home(), display_hermes_home() — profile-aware paths
+├── scripts/              # check, run_tests.sh, code_health/, ci/
+├── evals/                # live-model A/B and probe harnesses
+└── apps/docs/            # Fumadocs docs app
+```
+
+**User state:** `~/.hermes/config.yaml` (settings), `.env` (secrets only), `logs/` (`hermes logs`);
+all profile-aware via `get_hermes_home()`.
+
+### Packages and Python shape
+
+A topic that outgrows its file becomes a folder: `<stem>/__init__.py` is the **facade** (its
+docstring names each module's job, `__all__` is the surface, PEP 562 `__getattr__` only for a
+measured startup cost or import hazard it names; no behaviour; `tools/connectors/` is the model),
+`<stem>/<topic>.py` holds the code. Flat `<stem>_<topic>.py` siblings (`gateway/run.py`,
+`cron/scheduler.py`) stay until touched; add none unless an area AGENTS.md still prescribes one
+(`tui_gateway` RPC methods, `tools/` backends). A family folder keeps its ABC/Protocol, one module
+per variant and a name → variant table (`terminal_backends/`, its table still in
+`backends.py`). Tool folders register from `tool.py`; tests mirror folders.
+
+- **Find code by topic:** `search_files` for `def name` in `<stem>/` and `<stem>_*.py`, not the facade.
+- **Imports go at module top:** topic modules import one another, never the facade; a cycle means
+  a shared name belongs in a lower module. Patch where the name is looked up.
+- **Size and complexity are ratcheted per unit:** new functions CC ≤ 20, ≤ 300 lines, nesting ≤ 6;
+  files ≤ 2,000 lines; units already over may only go down (move code into `<stem>/`).
+- **Shape:** code imports on 3.11 (no PEP 695 syntax); import has no side effect but tool registration
+  and `hermes_constants`' retired-profile-home audit hook (no I/O, threads, config or env reads); input is parsed where it enters into a frozen dataclass, `Enum`,
+  `Literal` or the area's wire model (Pydantic in `tui_gateway`); one return shape per function;
+  dispatch by table, not `if name ==` ladders; collaborators are objects, not mixins; no module
+  constant kept only for tests to patch.
+- **No re-export shims for internal moves;** internal paths are not API. Moving a symbol means
+  fixing its docs in the same PR (search `apps/docs`, `skills/`, every `AGENTS.md`).
