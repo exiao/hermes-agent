@@ -993,6 +993,10 @@ or opted-in explicit targets. `all` expansions do not gain home mirror eligibili
 briefs are labelled user turns appended at a turn boundary, preserving role alternation
 (`cron/AGENTS.md`).
 
+Canonical local CLI/TUI/Desktop sessions admit completion and watch events into the same durable
+FIFO as human input (private launch policy, `internal_notification` display kind); observers never
+own or consume those turns, and an interrupted started turn stays unknown and pauses its followers.
+
 ## `/login` (off-turn, paired DM only)
 
 `/login` is registered in `hermes_cli/commands.py` with `busy_policy="dispatch"` and
