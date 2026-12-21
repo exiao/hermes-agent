@@ -87,3 +87,35 @@ def test_origin_is_lossless_data_not_new_prompt_lines_or_a_guessed_target():
     assert rendered.endswith("\n\nrequest")
     assert runner._steer_text_with_origin("", event) == ""
     assert runner._steer_text_with_origin("  ", event) == "  "
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("route", ["priority", "normal", "redirect", "priority_redirect"])
+async def test_busy_quote_reply_keeps_the_quoted_message(route):
+    """A quote-reply sent mid-turn ("this i mean") must reach the agent with what it quotes."""
+    runner = GatewayRunner(config=GatewayConfig())
+    source = SessionSource(platform=Platform.SIGNAL, chat_id="group:abc", user_id="+15551230002", chat_type="group")
+    event = MessageEvent(text="this i mean", source=source, message_id="m2",
+                         reply_to_message_id="m1", reply_to_text="Merge PR 923 and deploy it")
+
+    class Receiver:
+        _supports_active_turn_redirect = True
+        payload = None
+
+        def steer(self, text):
+            self.payload = text
+            return True
+
+        redirect = steer
+
+    receiver = Receiver()
+    runner._session_state("key").turn.agent = receiver
+    if route == "priority":
+        runner._hm_busy_steer(event, receiver, "key")
+    elif route == "priority_redirect":
+        await runner._hm_busy_interrupt(event, source, receiver, "key")
+    else:
+        await runner._resolve_busy_steer_or_redirect(event, "key", "interrupt" if route == "redirect" else "steer", receiver)
+    assert receiver.payload.count("Merge PR 923 and deploy it") == 1
+    assert receiver.payload.index("Merge PR 923 and deploy it") < receiver.payload.index("this i mean")
+    assert receiver.payload.endswith("this i mean")
