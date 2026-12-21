@@ -1616,7 +1616,7 @@ class TestSecretFileAssignmentRedaction:
         wide = "1|" + " " * 20000 + "token:"
         started = time.perf_counter()
         assert redact_sensitive_text(wide, force=True, file_read=True, secret_file=True) == wide
-        assert time.perf_counter() - started < 1.0
+        assert time.perf_counter() - started < 3.0  # quadratic is minutes; 1.0 flaked on a loaded 4-vCPU runner
 
 
 class TestHermesHomePathClassification:

@@ -375,7 +375,7 @@ def get_default_hermes_root(home: str | os.PathLike | None = None) -> Path:
         if _default_hermes_root_memo[:2] == memo_key:
             return _default_hermes_root_memo[2]
     # Upstream logic keeps the link spelling and the logical profiles/<name> shape.
-    result = _hermes_root_of(native_home, abs_path)
+    result = _hermes_root_of(native_home, env_path.absolute() if env_path is not None else None)
     if home is None:
         _default_hermes_root_memo = (*memo_key, result)
     return result
