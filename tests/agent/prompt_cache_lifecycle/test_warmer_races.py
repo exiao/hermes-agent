@@ -250,7 +250,7 @@ def test_a_reset_never_lands_between_the_epoch_check_and_the_add(tmp_path):
             if frame.f_code is pcw.PromptCacheWarmer._add_to_session_totals.__code__:
                 if event == "call":
                     paused.set()
-                    assert resume.wait(10)
+                    assert resume.wait(60)
                 elif event == "return":
                     order.append("add")
             return worker_trace
@@ -273,10 +273,10 @@ def test_a_reset_never_lands_between_the_epoch_check_and_the_add(tmp_path):
 
         worker = threading.Thread(target=traced, args=(warmer._refresh, worker_trace, run))
         worker.start()
-        assert paused.wait(5)
+        assert paused.wait(30)  # settrace makes the refresh slow; 5 s flaked on a loaded 4-vCPU runner
         reset = threading.Thread(target=traced, args=(AIAgent.reset_session_state, reset_trace, agent))
         reset.start()
-        assert reached.wait(5)  # the reset reached the contested lock while the add is paused inside it
+        assert reached.wait(30)  # the reset reached the contested lock while the add is paused inside it
         # Without the shared lock the reset's body runs now; with it, it cannot until the add returns.
         assert not inside.wait(2.0)
         resume.set()
