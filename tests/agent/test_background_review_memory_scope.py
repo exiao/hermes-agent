@@ -43,6 +43,19 @@ class TestReviewToolWhitelistScope:
             _review_agent(memory_enabled=False, user_profile_enabled=False), None, review_memory=True)
         assert "memory" not in whitelist
 
+    def test_skip_memory_parent_with_a_live_store_keeps_memory_tool(self):
+        # A cold /refine parent is built with skip_memory=True: prompt flags off, store flags on.
+        agent = _review_agent(memory_enabled=False, user_profile_enabled=False)
+        agent._memory_store = SimpleNamespace(memory_enabled=True, user_profile_enabled=False)
+        whitelist, _extra = bg._review_tool_whitelist(agent, None, review_memory=True)
+        assert "memory" in whitelist
+
+    def test_store_with_memory_off_stays_memory_free(self):
+        agent = _review_agent(memory_enabled=False, user_profile_enabled=False)
+        agent._memory_store = SimpleNamespace(memory_enabled=False, user_profile_enabled=False)
+        whitelist, _extra = bg._review_tool_whitelist(agent, None, review_memory=True)
+        assert "memory" not in whitelist
+
     def test_default_scope_is_memoryless_fail_closed(self):
         # Unknown trigger (default) must not grant memory: the incident fork was a
         # skill review that used memory nobody asked it to touch.

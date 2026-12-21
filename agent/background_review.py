@@ -1229,7 +1229,11 @@ def _review_tool_whitelist(
     # Gate the built-in memory tool on BOTH the profile's memory flags and the trigger that fired
     # (#105921): a skill-nudge review never gets the memory tool, so an unattended fork cannot
     # act on the memory tool's "consolidate now" hint and delete entries no one reviewed.
-    memory_on = review_agent._memory_enabled or review_agent._user_profile_enabled
+    # Fork: skip_memory clears _memory_enabled (prompt injection) while the store keeps its flags, so a
+    # cold /refine parent still has a writable store; read the store, not the prompt switch.
+    store = getattr(review_agent, "_memory_store", None)
+    memory_on = review_agent._memory_enabled or review_agent._user_profile_enabled or (
+        store is not None and (store.memory_enabled or store.user_profile_enabled))
     review_toolsets = ["memory", "skills"] if memory_on and review_memory else ["skills"]
     whitelist = {t["function"]["name"] for t in get_tool_definitions(enabled_toolsets=review_toolsets, quiet_mode=True)}
     # Read-only file tools: denying read_file/search_files caused a per-review denial storm that
