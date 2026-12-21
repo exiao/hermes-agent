@@ -33,7 +33,7 @@ A change to the stock system prompt or `tools[]` fails `tests/ci/test_prompt_sur
 
 ## Choosing a change
 
-For proposals and triage, apply the [contribution rubric and footprint ladder](apps/docs/content/en/developer-guide/contributing.md#contribution-rubric). Only close as implemented on main, unreproducible or incoherent. Leave doubtful cases open. Maintainers decide questions of taste. Preserve opt-in telemetry and keep secrets out of settings. Prefer an existing extension point over a new core tool.
+For proposals and triage, apply the [contribution rubric and footprint ladder](apps/docs/content/en/developer-guide/contributing.md#contribution-rubric). Only close as implemented on main, unreproducible or incoherent. Leave doubtful cases open. Maintainers decide questions of taste. Gate outbound telemetry behind an opt-in, and keep `.env` for secrets only (behaviour goes in `config.yaml`). Prefer an existing extension point over a new core tool.
 
 **Before you call it a bug,** verify the claim AND the intent (`git log -p -S "<symbol>"`): the
 isolation is often the design (profiles are islands on purpose), an absence can be load-bearing,
