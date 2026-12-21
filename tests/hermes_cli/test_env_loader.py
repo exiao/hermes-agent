@@ -430,8 +430,8 @@ def test_get_default_hermes_root_symlink_under_root_to_outside_is_custom(tmp_pat
 
     # The custom home is its own root (the outside target, kept in its link spelling), NOT native.
     root = get_default_hermes_root(work)
+    assert root == work
     assert root.resolve() == outside.resolve()
-    assert root.resolve() != native.resolve()
 
 
 def test_symlinked_custom_home_under_root_does_not_inherit_root_env(tmp_path, monkeypatch):
