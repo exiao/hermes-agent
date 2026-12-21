@@ -7,7 +7,7 @@ goes in `apps/docs/content/en/developer-guide/`.
 
 ## This checkout is a fork
 
-Eric's fork (`exiao/hermes-agent`). Read `UPDATE_HERMES_WORKFLOW.md` before editing: branches, remotes, upstream syncs.
+Eric's fork (`exiao/hermes-agent`). Before editing, follow the [daily rules](UPDATE_HERMES_WORKFLOW.md#daily-rules). Use [upstream sync](UPDATE_HERMES_WORKFLOW.md#syncing-with-upstream) only for sync work. Never push to upstream or directly to main.
 
 **Never give up on the right solution.**
 
@@ -31,25 +31,9 @@ A change to the stock system prompt or `tools[]` fails `tests/ci/test_prompt_sur
 `scripts/ci/prompt_surface.py render` is committed with it, and that snapshot
 (`tests/fixtures/prompt_surface/`) needs a hermes-agent-core approval to merge.
 
-## Contribution rubric
+## Choosing a change
 
-The project's intent layer, for contributors and for the triage sweeper (which may only close on
-`implemented_on_main`, `cannot_reproduce` or `incoherent`; taste-based closes are a maintainer's
-call, and when in doubt a PR stays open). Long form with examples:
-`apps/docs/content/en/developer-guide/contributing.md` § Contribution rubric.
-
-**Wanted:** real bug fixes (repro on `main`, the exact line, the whole class incl. sibling paths);
-reach at the edges (adapters, providers, models, UI features) wired into the existing setup UX;
-god-file → module refactors; extending before duplicating (3+ PRs in one category → an ABC +
-orchestrator); behaviour-contract tests; E2E with real imports against a temp `HERMES_HOME` for
-resolution, config, security and I/O changes; salvage by cherry-pick so authorship survives.
-
-**Rejected even when well-built:** hooks with no concrete consumer; new `HERMES_*` env vars for
-non-secret config (`.env` is secrets only, behaviour goes in `config.yaml`); a new core tool when
-terminal + file or a skill already does the job; `offset`/`limit` pagination on instructional tools;
-"fixes" that destroy the feature they secure; outbound telemetry without an opt-in gate;
-change-detector tests; plugins that touch core files; third-party products in the core tree (ship a
-standalone plugin repo).
+For proposals and triage, apply the [contribution rubric and footprint ladder](apps/docs/content/en/developer-guide/contributing.md#contribution-rubric). Only close as implemented on main, unreproducible or incoherent. Leave doubtful cases open. Maintainers decide questions of taste. Preserve opt-in telemetry and keep secrets out of settings. Prefer an existing extension point over a new core tool.
 
 **Before you call it a bug,** verify the claim AND the intent (`git log -p -S "<symbol>"`): the
 isolation is often the design (profiles are islands on purpose), an absence can be load-bearing,
@@ -59,63 +43,9 @@ and a fix that cannot point to the line where the bug manifests has an unverifie
 Advisories or security@nousresearch.com), never into a public issue, PR, commit or comment; §3.2
 hardening is ordinary public work. Name the §2 boundary crossed, with a repro on `main`.
 
-**Footprint ladder** (take the highest rung that solves it): extend existing code → CLI command +
-skill → service-gated tool (`check_fn` answers reachability/opt-in, never per-session surface) →
-plugin → MCP server in the catalog → new core tool (fundamental, broadly useful, unreachable
-otherwise).
+## Working locally
 
-## Development Environment
-
-`source ./activate` (`activate.fish`, `activate.ps1`) provisions and activates the PM environment; pick an isolated `HERMES_HOME`/`HERMES_RUNTIME_DIR` first
-(`apps/docs/content/en/reference/package-management.md#developer-workflow`). Tests need the separate test
-environment in `CONTRIBUTING.md`. **`python scripts/check`** (`just check`) runs every blocking
-lint check CI runs, with CI's pinned tools; `--install-hook pre-push` runs it on every push (re-run
-after pulling to refresh the hook). `just` lists every developer command (lefthook calls the same
-recipes); a new command is a `scripts/` file plus a recipe. The `HX0xx`/`PS-P0x` rules and their
-fixes are in `scripts/code_health/config.py`; `# noqa` does not waive a finding,
-`# health: allow <RULE> -- <why>` does.
-
-## Project Structure
-
-The filesystem is canonical. Load-bearing entry points:
-
-```
-hermes-agent/
-├── run_agent.py          # AIAgent facade; the turn loop lives in agent/turn_*.py
-├── cli.py                # HermesCLI (REPL, slash dispatch) + hermes_cli/cli_*_mixin.py
-├── persistence/          # storage interface and its sqlite/ backend
-├── hermes_constants.py   # get_hermes_home(), display_hermes_home() — profile-aware paths
-├── scripts/              # check, run_tests.sh, code_health/, ci/
-├── evals/                # live-model A/B and probe harnesses
-└── apps/docs/            # Fumadocs docs app
-```
-
-**User state:** `~/.hermes/config.yaml` (settings), `.env` (secrets only), `logs/` (`hermes logs`);
-all profile-aware via `get_hermes_home()`.
-
-### Packages and Python shape
-
-A topic that outgrows its file becomes a folder: `<stem>/__init__.py` is the **facade** (its
-docstring names each module's job, `__all__` is the surface, PEP 562 `__getattr__` only for a
-measured startup cost or import hazard it names; no behaviour; `tools/connectors/` is the model),
-`<stem>/<topic>.py` holds the code. Flat `<stem>_<topic>.py` siblings (`gateway/run.py`,
-`cron/scheduler.py`) stay until touched; add none unless an area AGENTS.md still prescribes one
-(`tui_gateway` RPC methods, `tools/` backends). A family folder keeps its ABC/Protocol, one module
-per variant and a name → variant table (`terminal_backends/`, its table still in
-`backends.py`). Tool folders register from `tool.py`; tests mirror folders.
-
-- **Find code by topic:** `search_files` for `def name` in `<stem>/` and `<stem>_*.py`, not the facade.
-- **Imports go at module top:** topic modules import one another, never the facade; a cycle means
-  a shared name belongs in a lower module. Patch where the name is looked up.
-- **Size and complexity are ratcheted per unit:** new functions CC ≤ 20, ≤ 300 lines, nesting ≤ 6;
-  files ≤ 2,000 lines; units already over may only go down (move code into `<stem>/`).
-- **Shape:** code imports on 3.11 (no PEP 695 syntax); import has no side effect but tool registration
-  and `hermes_constants`' retired-profile-home audit hook (no I/O, threads, config or env reads); input is parsed where it enters into a frozen dataclass, `Enum`,
-  `Literal` or the area's wire model (Pydantic in `tui_gateway`); one return shape per function;
-  dispatch by table, not `if name ==` ladders; collaborators are objects, not mixins; no module
-  constant kept only for tests to patch.
-- **No re-export shims for internal moves;** internal paths are not API. Moving a symbol means
-  fixing its docs in the same PR (search `apps/docs`, `skills/`, every `AGENTS.md`).
+For simple queries, skip setup and unrelated routes. Before running code, isolate `HERMES_HOME` and `HERMES_RUNTIME_DIR`. Use the [development environment](UPDATE_HERMES_WORKFLOW.md#development-environment) for setup and checks and [project structure](UPDATE_HERMES_WORKFLOW.md#project-structure) for navigation. Before changing Python modules follow the [package rules](UPDATE_HERMES_WORKFLOW.md#packages-and-python-shape). Run `python scripts/check` for CI lint.
 
 ## Rules that apply everywhere
 
