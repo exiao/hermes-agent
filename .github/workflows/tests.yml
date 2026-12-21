@@ -44,13 +44,16 @@ jobs:
     # job 338-378 s vs 365-397 s) for ~6% fewer billed vCPU-minutes.
     # run_tests_parallel.py partitions from the checkout alone, so every slice agrees
     # on the split without a planning job.
-    name: Run tests (${{ matrix.slice }}/6)
+    # Fork: GitHub-hosted ubuntu-latest has 4 vCPU (upstream's Blacksmith slices have 16), so
+    # twelve slices at 6 workers keep upstream's 1.5x oversubscription. 24 workers on 4 vCPU
+    # starved pooled batches past the 600 s file cap and turned timing tests red.
+    name: Run tests (${{ matrix.slice }}/12)
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
-        slice: [1, 2, 3, 4, 5, 6]
+        slice: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]
     steps:
       - name: Checkout code
         uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7.0.1
@@ -116,10 +119,10 @@ jobs:
         # set is identical to the list the removed matrix job used to pass in.
         run: just test-all
         env:
-          HERMES_TEST_SLICE: ${{ matrix.slice }}/6
+          HERMES_TEST_SLICE: ${{ matrix.slice }}/12
           HERMES_TEST_FORKSERVER: "1"
           HERMES_TEST_POOLED: "1"
-          HERMES_TEST_WORKERS: 24
+          HERMES_TEST_WORKERS: 6
           HERMES_TEST_FILE_TIMEOUT: 600
           # Ensure tests don't accidentally call real APIs
           OPENROUTER_API_KEY: ""

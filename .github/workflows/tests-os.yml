@@ -98,6 +98,8 @@ jobs:
           - name: macOS-only tests
             runner: macos-latest
             marker: macos
+            # Fork: the 3-vCPU GitHub macOS runner needs ~25 min for this lane.
+            timeout: 45
           # 16 vCPU (16 workers, as on 32): the job takes ~4 min instead of ~3.2, still
           # ~2 min ahead of the slowest required jobs, for half the price per minute.
           # Not more workers than cores: these files spawn nested PowerShell trees, and
