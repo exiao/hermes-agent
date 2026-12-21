@@ -28,12 +28,13 @@ def test_credential_pool_seed_prefers_active_scope_over_raw_dotenv(monkeypatch):
     value into ``get_secret``. If the pool seed prefers the file value first, it
     can persist ``op://...`` or stale plaintext instead of the scoped secret.
     """
-    from agent import credential_pool
+    from agent.credential_pool import seeding as credential_pool
 
+    # The raw profile .env value (via the config-layer resolver) is a stale op:// ref.
     monkeypatch.setattr(
         credential_pool,
-        "load_env",
-        lambda: {"OPENROUTER_API_KEY": "op://Private/Stale/key"},
+        "get_env_value_prefer_dotenv",
+        lambda _key: "op://Private/Stale/key",
     )
     monkeypatch.setenv("OPENROUTER_API_KEY", "sk-default-leak")
     monkeypatch.setattr(

@@ -18,6 +18,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from utils import is_truthy_value
+from tools.registry import registry as _tool_registry
 from tools.toolsets import TOOLSETS, get_toolset_names
 
 logger = logging.getLogger(__name__)
@@ -129,10 +130,9 @@ def _resolve_child_toolsets(parent_agent, toolsets, effective_role):
     if parent_enabled is not None:
         parent_toolsets = set(parent_enabled)
     elif parent_agent and hasattr(parent_agent, "valid_tool_names"):
-        import model_tools
         parent_toolsets = {
             toolset for name in parent_agent.valid_tool_names
-            if (toolset := model_tools.get_toolset_for_tool(name)) is not None}
+            if (toolset := _tool_registry.get_toolset_for_tool(name)) is not None}
     else:
         parent_toolsets = set(DEFAULT_TOOLSETS)
     canonical = _get_toolset_canonical_map()
@@ -218,9 +218,6 @@ def _normalize_role(r: Optional[str]) -> str:
         logger.warning("Unknown delegate_task role=%r, coercing to 'leaf'", r)
         return "leaf"
     return r_norm
-
-DEFAULT_MAX_ITERATIONS = 250
-
 
 def _open_child_session_db(parent_agent) -> Any:
     """DEDICATED store handle for the child, or None: the parent's handle can be closed by its own lifecycle while
@@ -494,6 +491,8 @@ def _build_child_agent(
             effective_requested_provider=rt.get("requested_provider"),
         )
     child._print_fn = getattr(parent_agent, "_print_fn", None)
+    # An inherited launch key stays the child's credential too (#142362); a different key never matches it.
+    child._launch_api_key = getattr(parent_agent, "_launch_api_key", None)
     _apply_child_cache_ttl(child)
     if child_session_db is not None:
         child._owns_session_db = True  # released by the child's close(), never by the parent
@@ -802,7 +801,7 @@ def delegate_task(
         )
 
     cfg = delegate_tool_config._load_config()
-    default_max_iter = cfg.get("max_iterations", DEFAULT_MAX_ITERATIONS)
+    default_max_iter = delegate_tool_config._get_max_iterations()
     # Caller-supplied max_iterations is ignored: the config value is authoritative
     # so budgets stay predictable (kwarg kept for internal callers/tests).
     if max_iterations is not None and max_iterations != default_max_iter:

@@ -55,24 +55,40 @@ def test_flagged(cmd):
     "cmd",
     [
         "git -C /tmp/x status",
-        "git -C /tmp/x push origin main",
+        "git -C /tmp/x push origin feature",
         "git -C /tmp/x branch -d feature",
         "git -C /tmp/x reset --soft HEAD~1",
         "git --no-pager log push --force",
         "git status && echo push --force",
         'git -C "/tmp/g space" status',
-        "git -C my\\ repo push origin main",
-        "git -C $(git rev-parse --show-toplevel) push origin main",
-        "git -C $(realpath $(pwd)) push origin main",
+        "git -C my\\ repo push origin feature",
+        "git -C $(git rev-parse --show-toplevel) push origin feature",
+        "git -C $(realpath $(pwd)) push origin feature",
         "git --no-pager log --oneline push --force",
         # A value-less option, or an unknown one with no option after its word, takes no value.
         "git -P log --oneline push --force",
         "git -q log push --force",
-        "git -C $(dirname $(realpath $(pwd))) push origin main",
+        "git -C $(dirname $(realpath $(pwd))) push origin feature",
     ],
 )
 def test_not_flagged(cmd):
     assert not detect_dangerous_command(cmd)[0], cmd
+
+
+# Fork policy: any push to main/master is flagged, with or without git -C <dir>.
+@pytest.mark.parametrize(
+    "cmd",
+    [
+        "git -C /tmp/x push origin main",
+        "git -C my\\ repo push origin main",
+        "git -C $(git rev-parse --show-toplevel) push origin main",
+        "git -C $(realpath $(pwd)) push origin main",
+        "git -C $(dirname $(realpath $(pwd))) push origin main",
+    ],
+)
+def test_fork_policy_flags_push_to_main(cmd):
+    flagged, _, desc = detect_dangerous_command(cmd)
+    assert flagged and "main/master" in desc, (cmd, desc)
 
 
 @pytest.mark.parametrize(

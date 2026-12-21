@@ -1,0 +1,20 @@
+{
+  "description": "Attach a local file to the current chat. Works on Signal, Telegram, Discord, Slack and other chats, for any file type (docs, config, code, archives, images, audio, video). Returns a MEDIA:<path> string.\n\nYou MUST echo the returned MEDIA:<path> verbatim in your final reply text (own line, blank line above). The gateway scans reply text, not tool results. Skipping this step silently sends zero attachments. For multiple files, one MEDIA line per file.",
+  "name": "send_file",
+  "parameters": {
+    "properties": {
+      "caption": {
+        "description": "Optional caption prepended to the returned MEDIA line",
+        "type": "string"
+      },
+      "file_path": {
+        "description": "Absolute or ~/relative path to the file",
+        "type": "string"
+      }
+    },
+    "required": [
+      "file_path"
+    ],
+    "type": "object"
+  }
+}

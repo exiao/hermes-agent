@@ -71,7 +71,7 @@ class TestCredentialPoolSeedsFromDotEnv:
         _write_env_file(isolated_hermes_home, DEEPSEEK_API_KEY="sk-dotenv-only-12345")
         assert "DEEPSEEK_API_KEY" not in os.environ
 
-        from agent.credential_pool import _seed_from_env
+        from agent.credential_pool.seeding import _seed_from_env
         entries = []
         changed, active_sources = _seed_from_env("deepseek", entries)
 
@@ -86,7 +86,7 @@ class TestCredentialPoolSeedsFromDotEnv:
 
     def test_empty_dotenv_no_entries(self, isolated_hermes_home):
         """No .env file, no env vars → no entries seeded (and no crash)."""
-        from agent.credential_pool import _seed_from_env
+        from agent.credential_pool.seeding import _seed_from_env
         entries = []
         changed, active_sources = _seed_from_env("deepseek", entries)
         assert changed is False
@@ -102,7 +102,7 @@ class TestCredentialPoolSeedsFromDotEnv:
         _write_env_file(isolated_hermes_home, DEEPSEEK_API_KEY="sk-dotenv-fresh")
         monkeypatch.setenv("DEEPSEEK_API_KEY", "sk-env-stale-xyz")
 
-        from agent.credential_pool import _seed_from_env
+        from agent.credential_pool.seeding import _seed_from_env
         entries = []
         changed, _ = _seed_from_env("deepseek", entries)
 
@@ -119,7 +119,7 @@ class TestCredentialPoolSeedsFromDotEnv:
             DEEPSEEK_API_KEY="sk-stale-plaintext",
         )
         from agent import secret_scope as ss
-        from agent.credential_pool import _seed_from_env
+        from agent.credential_pool.seeding import _seed_from_env
 
         token = ss.set_secret_scope(
             {"DEEPSEEK_API_KEY": "sk-profile-resolved-deepseek"}
@@ -142,7 +142,7 @@ class TestCredentialPoolSeedsFromDotEnv:
             DEEPSEEK_API_KEY="sk-stale-plaintext",
         )
         from agent import secret_scope as ss
-        from agent.credential_pool import _seed_from_env
+        from agent.credential_pool.seeding import _seed_from_env
 
         token = ss.set_secret_scope({})
         try:
@@ -163,7 +163,7 @@ class TestCredentialPoolSeedsFromDotEnv:
             DEEPSEEK_API_KEY="op://Private/DeepSeek/key",
         )
         from agent import secret_scope as ss
-        from agent.credential_pool import _seed_from_env
+        from agent.credential_pool.seeding import _seed_from_env
 
         token = ss.set_secret_scope(
             {"DEEPSEEK_API_KEY": "sk-profile-resolved-deepseek"}
@@ -318,7 +318,7 @@ class TestAnthropicEnvAuthTypeClassification:
     """
 
     def _seed(self, env_var, token):
-        from agent.credential_pool import _seed_from_env
+        from agent.credential_pool.seeding import _seed_from_env
         entries = []
         _seed_from_env("anthropic", entries)
         # The seeded entry whose label is the env var we wrote.
@@ -373,7 +373,7 @@ class TestSeedFromEnvScopeAuthoritative:
         ss.set_multiplex_active(True)
         tok = ss.set_secret_scope({"OPENAI_API_KEY": "sk-profileB-other"})
         try:
-            from agent.credential_pool import _seed_from_env
+            from agent.credential_pool.seeding import _seed_from_env
             entries = []
             changed, active_sources = _seed_from_env("deepseek", entries)
         finally:
@@ -394,7 +394,7 @@ class TestSeedFromEnvScopeAuthoritative:
         ss.set_multiplex_active(True)
         tok = ss.set_secret_scope({"DEEPSEEK_API_KEY": "sk-profileB-deepseek"})
         try:
-            from agent.credential_pool import _seed_from_env
+            from agent.credential_pool.seeding import _seed_from_env
             entries = []
             changed, active_sources = _seed_from_env("deepseek", entries)
         finally:
@@ -412,7 +412,7 @@ class TestSeedFromEnvScopeAuthoritative:
         ss.set_multiplex_active(False)  # no scope installed
         monkeypatch.setenv("DEEPSEEK_API_KEY", "sk-cli-user")
 
-        from agent.credential_pool import _seed_from_env
+        from agent.credential_pool.seeding import _seed_from_env
         entries = []
         changed, active_sources = _seed_from_env("deepseek", entries)
 

@@ -57,7 +57,7 @@ class TestMcpInterpolationUsesScope:
     """MCP config ${VAR} interpolation resolves through the secret scope."""
 
     def test_interpolation_reads_scope(self, monkeypatch):
-        from tools.mcp.config import _interpolate_env_vars
+        from tools.mcp.transport import _interpolate_env_vars
         monkeypatch.setenv("MY_MCP_TOKEN", "global-token")
         ss.set_multiplex_active(True)
         tok = ss.set_secret_scope({"MY_MCP_TOKEN": "profile-token"})
@@ -68,13 +68,13 @@ class TestMcpInterpolationUsesScope:
             ss.reset_secret_scope(tok)
 
     def test_interpolation_unset_keeps_placeholder(self, monkeypatch):
-        from tools.mcp.config import _interpolate_env_vars
+        from tools.mcp.transport import _interpolate_env_vars
         monkeypatch.delenv("UNSET_MCP_VAR", raising=False)
         # multiplex off: unset var keeps literal placeholder (legacy behavior)
         assert _interpolate_env_vars("${UNSET_MCP_VAR}") == "${UNSET_MCP_VAR}"
 
     def test_interpolation_off_reads_environ(self, monkeypatch):
-        from tools.mcp.config import _interpolate_env_vars
+        from tools.mcp.transport import _interpolate_env_vars
         monkeypatch.setenv("MY_MCP_TOKEN", "env-token")
         # multiplex off: legacy os.environ resolution
         assert _interpolate_env_vars("${MY_MCP_TOKEN}") == "env-token"

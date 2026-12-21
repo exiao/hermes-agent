@@ -3,9 +3,9 @@
     "prompt_tokens": {
       "context": 134,
       "stable": 1836,
-      "volatile": 1268
+      "volatile": 1247
     },
-    "tool_tokens": 9444,
+    "tool_tokens": 10704,
     "tools": [
       "browser_cdp",
       "browser_dialog",
@@ -13,10 +13,12 @@
       "clarify",
       "delegate_task",
       "execute_code",
+      "manage_connections",
       "memory",
       "patch",
       "read_file",
       "search_files",
+      "send_file",
       "skill_manage",
       "skill_view",
       "skills_list",
@@ -24,6 +26,7 @@
       "tool_call",
       "tool_describe",
       "tool_search",
+      "video_analyze",
       "vision_analyze",
       "web_extract",
       "web_search",
@@ -34,9 +37,9 @@
     "prompt_tokens": {
       "context": 0,
       "stable": 1225,
-      "volatile": 1268
+      "volatile": 1247
     },
-    "tool_tokens": 9444,
+    "tool_tokens": 10704,
     "tools": [
       "browser_cdp",
       "browser_dialog",
@@ -44,10 +47,12 @@
       "clarify",
       "delegate_task",
       "execute_code",
+      "manage_connections",
       "memory",
       "patch",
       "read_file",
       "search_files",
+      "send_file",
       "skill_manage",
       "skill_view",
       "skills_list",
@@ -55,6 +60,7 @@
       "tool_call",
       "tool_describe",
       "tool_search",
+      "video_analyze",
       "vision_analyze",
       "web_extract",
       "web_search",
@@ -65,9 +71,9 @@
     "prompt_tokens": {
       "context": 0,
       "stable": 1646,
-      "volatile": 1266
+      "volatile": 1245
     },
-    "tool_tokens": 9444,
+    "tool_tokens": 10704,
     "tools": [
       "browser_cdp",
       "browser_dialog",
@@ -75,10 +81,12 @@
       "clarify",
       "delegate_task",
       "execute_code",
+      "manage_connections",
       "memory",
       "patch",
       "read_file",
       "search_files",
+      "send_file",
       "skill_manage",
       "skill_view",
       "skills_list",
@@ -86,6 +94,7 @@
       "tool_call",
       "tool_describe",
       "tool_search",
+      "video_analyze",
       "vision_analyze",
       "web_extract",
       "web_search",
@@ -96,9 +105,9 @@
     "prompt_tokens": {
       "context": 0,
       "stable": 2420,
-      "volatile": 1264
+      "volatile": 1243
     },
-    "tool_tokens": 9524,
+    "tool_tokens": 10784,
     "tools": [
       "browser_cdp",
       "browser_dialog",
@@ -106,10 +115,12 @@
       "clarify",
       "delegate_task",
       "execute_code",
+      "manage_connections",
       "memory",
       "patch",
       "read_file",
       "search_files",
+      "send_file",
       "skill_manage",
       "skill_view",
       "skills_list",
@@ -117,6 +128,7 @@
       "tool_call",
       "tool_describe",
       "tool_search",
+      "video_analyze",
       "vision_analyze",
       "web_extract",
       "web_search",
@@ -127,9 +139,9 @@
     "prompt_tokens": {
       "context": 0,
       "stable": 1225,
-      "volatile": 1268
+      "volatile": 1247
     },
-    "tool_tokens": 9444,
+    "tool_tokens": 10704,
     "tools": [
       "browser_cdp",
       "browser_dialog",
@@ -137,10 +149,12 @@
       "clarify",
       "delegate_task",
       "execute_code",
+      "manage_connections",
       "memory",
       "patch",
       "read_file",
       "search_files",
+      "send_file",
       "skill_manage",
       "skill_view",
       "skills_list",
@@ -148,6 +162,7 @@
       "tool_call",
       "tool_describe",
       "tool_search",
+      "video_analyze",
       "vision_analyze",
       "web_extract",
       "web_search",
@@ -158,9 +173,9 @@
     "prompt_tokens": {
       "context": 0,
       "stable": 1018,
-      "volatile": 1268
+      "volatile": 1247
     },
-    "tool_tokens": 9444,
+    "tool_tokens": 10704,
     "tools": [
       "browser_cdp",
       "browser_dialog",
@@ -168,10 +183,12 @@
       "clarify",
       "delegate_task",
       "execute_code",
+      "manage_connections",
       "memory",
       "patch",
       "read_file",
       "search_files",
+      "send_file",
       "skill_manage",
       "skill_view",
       "skills_list",
@@ -179,6 +196,7 @@
       "tool_call",
       "tool_describe",
       "tool_search",
+      "video_analyze",
       "vision_analyze",
       "web_extract",
       "web_search",
@@ -188,10 +206,10 @@
   "desktop.claude": {
     "prompt_tokens": {
       "context": 0,
-      "stable": 1495,
-      "volatile": 1269
+      "stable": 1552,
+      "volatile": 1248
     },
-    "tool_tokens": 10100,
+    "tool_tokens": 11360,
     "tools": [
       "browser_cdp",
       "browser_dialog",
@@ -199,11 +217,13 @@
       "clarify",
       "delegate_task",
       "execute_code",
+      "manage_connections",
       "memory",
       "patch",
       "react_to_message",
       "read_file",
       "search_files",
+      "send_file",
       "skill_manage",
       "skill_view",
       "skills_list",
@@ -211,6 +231,7 @@
       "tool_call",
       "tool_describe",
       "tool_search",
+      "video_analyze",
       "vision_analyze",
       "web_extract",
       "web_search",
@@ -221,9 +242,9 @@
     "prompt_tokens": {
       "context": 0,
       "stable": 1244,
-      "volatile": 1269
+      "volatile": 1248
     },
-    "tool_tokens": 9444,
+    "tool_tokens": 10704,
     "tools": [
       "browser_cdp",
       "browser_dialog",
@@ -231,10 +252,12 @@
       "clarify",
       "delegate_task",
       "execute_code",
+      "manage_connections",
       "memory",
       "patch",
       "read_file",
       "search_files",
+      "send_file",
       "skill_manage",
       "skill_view",
       "skills_list",
@@ -242,6 +265,7 @@
       "tool_call",
       "tool_describe",
       "tool_search",
+      "video_analyze",
       "vision_analyze",
       "web_extract",
       "web_search",
@@ -252,9 +276,9 @@
     "prompt_tokens": {
       "context": 0,
       "stable": 1330,
-      "volatile": 1269
+      "volatile": 1248
     },
-    "tool_tokens": 9444,
+    "tool_tokens": 10704,
     "tools": [
       "browser_cdp",
       "browser_dialog",
@@ -262,10 +286,12 @@
       "clarify",
       "delegate_task",
       "execute_code",
+      "manage_connections",
       "memory",
       "patch",
       "read_file",
       "search_files",
+      "send_file",
       "skill_manage",
       "skill_view",
       "skills_list",
@@ -273,6 +299,7 @@
       "tool_call",
       "tool_describe",
       "tool_search",
+      "video_analyze",
       "vision_analyze",
       "web_extract",
       "web_search",

@@ -581,10 +581,10 @@ class SignalAdapter(BasePlatformAdapter):
                     logger.debug("Signal: skipping attachments for unauthorized sender %s", redact_phone(sender))
             return fetch_allowed
 
-        if attachments_data and not getattr(self, "ignore_attachments", False) and _may_fetch():
+        if attachments_data and _may_fetch():
             media_urls, media_types = await self._collect_attachments(attachments_data)
         own_media_types = list(media_types)  # the message's type ignores the quote (a text reply is not a photo burst)
-        if quote_data and not getattr(self, "ignore_attachments", False):
+        if quote_data:
             # The agent should SEE the quoted image, not only read its name: attach it like a new
             # one. Our own sends resolve to the original file; anything else (the user's photo, or
             # one of ours from before a restart) uses the thumbnail the sender's app put on the quote.
@@ -608,6 +608,11 @@ class SignalAdapter(BasePlatformAdapter):
         msg_type = MessageType.TEXT if not own_media_types else next(
             (mt for prefix, mt in _MEDIA_TYPE_BY_MIME_PREFIX if any(m.startswith(prefix) for m in own_media_types)),
             MessageType.DOCUMENT)
+        # signal-cli >= 0.14.8 says which attachment is a recorded voice note; an older one never does,
+        # so audio stays VOICE (speech-to-text) unless every audio attachment is marked a plain file.
+        audio_atts = [a for a in attachments_data if str(a.get("contentType") or "").startswith("audio/")]
+        if msg_type == MessageType.VOICE and audio_atts and all(a.get("isVoiceNote") is False for a in audio_atts):
+            msg_type = MessageType.AUDIO
         ts_ms = envelope_data.get("timestamp", 0)  # milliseconds since epoch
         timestamp = datetime.now(tz=UTC)
         if ts_ms:

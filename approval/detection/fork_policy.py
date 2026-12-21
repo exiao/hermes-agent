@@ -16,6 +16,8 @@ import re
 import shlex
 from typing import Optional
 
+from approval.detection.git_options import _GIT_PUSH
+
 # --- Self-termination -----------------------------------------------------------------------------------------------
 
 # Upstream descriptions this module REPLACES (the stricter patterns below reuse the same keys, so
@@ -75,8 +77,9 @@ def build_self_term_scan_view(command_lower: str) -> str:
 
 PUSH_TO_DEFAULT_BRANCH_DESCRIPTION = "git push to main/master (bypasses PR review)"
 PROTECTED_PUSH_PATTERNS = tuple((re.compile(p, re.IGNORECASE | re.DOTALL), d) for p, d in (
-    (r'\bgit\s+push\b\s+\S+\s+\S*[/:+\s](?:main|master)(?:\s|$|[\'"`])', PUSH_TO_DEFAULT_BRANCH_DESCRIPTION),
-    (r'\bgit\s+push\b\s+\S+\s+(?:main|master)(?:\s|$|[\'"`])', PUSH_TO_DEFAULT_BRANCH_DESCRIPTION),
+    # _GIT_PUSH reads past git's global options (`git -C <dir> --no-pager push origin main`).
+    (_GIT_PUSH + r'\s+\S+\s+\S*[/:+\s](?:main|master)(?:\s|$|[\'"`])', PUSH_TO_DEFAULT_BRANCH_DESCRIPTION),
+    (_GIT_PUSH + r'\s+\S+\s+(?:main|master)(?:\s|$|[\'"`])', PUSH_TO_DEFAULT_BRANCH_DESCRIPTION),
     (r'\bgh\s+pr\s+merge\b', "gh pr merge (bypasses PR review — Eric merges)"),
     (r'\bgh\s+(?:release|repo|workflow)\s+delete\b', "gh delete destructive resource"),
     (r'\bgh\s+repo\s+archive\b', "gh repo archive (near-permanent change)"),

@@ -173,7 +173,8 @@ async def test_handle_fast_command_gates_on_channel_model_override(monkeypatch, 
     monkeypatch.setattr(gateway_run, "_hermes_home", tmp_path)
     monkeypatch.setattr(gateway_run, "_load_gateway_config", dict)
     monkeypatch.setattr(gateway_run, "_resolve_gateway_model", lambda config=None: "unsupported-model")
-    monkeypatch.setattr(gateway_run, "_resolve_runtime_agent_kwargs", dict)
+    # Upstream passes a provider-less channel model as target_model; the stub must accept it.
+    monkeypatch.setattr(gateway_run, "_resolve_runtime_agent_kwargs", lambda target_model=None: {})
     monkeypatch.setattr(
         gateway_run,
         "_get_channel_override",
